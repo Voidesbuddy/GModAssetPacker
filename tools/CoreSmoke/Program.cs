@@ -643,6 +643,16 @@ async Task LiveUpdateCheckAsync()
 
     Check(result.Status == UpdateCheckStatus.UpdateAvailable, "GitHub сообщил о новой версии");
     Check(result.Release?.CanDownload == true, "у релиза есть архив для скачивания");
+
+    // Обратная проверка: клиент ровно той же версии не должен видеть обновление.
+    if (result.Release is { } latest)
+    {
+        using var currentChecker = new GitHubUpdateChecker(latest.Version);
+        var currentResult = await currentChecker.CheckAsync();
+
+        Console.WriteLine($"   клиент {latest.VersionText}: {currentResult.Message}");
+        Check(currentResult.Status == UpdateCheckStatus.UpToDate, "клиент последней версии обновлений не видит");
+    }
 }
 
 //  ============================  Утилиты  ============================

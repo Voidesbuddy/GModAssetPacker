@@ -118,7 +118,7 @@ GModAssetPacker.slnx
 ```powershell
 dotnet build GModAssetPacker.slnx
 
-# 108 проверок ядра на настоящих файлах: VMF, синтетический BSP, VPK, резолвер, VMT, фильтры, упаковка, обновления
+# 146 проверок ядра на настоящих файлах: VMF, синтетический BSP, VPK, резолвер, VMT, фильтры, упаковка, обновления
 dotnet build tools/CoreSmoke/CoreSmoke.csproj
 tools/CoreSmoke/bin/Debug/net10.0/CoreSmoke.exe
 
@@ -127,8 +127,7 @@ tools/CoreSmoke/bin/Debug/net10.0/CoreSmoke.exe --live-update-check
 
 # Проверка XAML, логики ViewModel + рендер превью в docs/ui-preview.png
 dotnet build tools/XamlSmoke/XamlSmoke.csproj
-tools/XamlSmoke/bin/Debug/net10.0-windows/XamlSmoke.exe
-```
+tools/XamlSmoke/bin/Debug/net10.0-windows/XamlSmoke.exe```
 
 `CoreSmoke` пишет фикстуры в `.tmp/` рядом с решением и удаляет их после прогона.
 `XamlSmoke` разворачивает визуальное дерево `MainWindow` в памяти (без показа окна), поэтому ловит ошибки,
