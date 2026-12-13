@@ -50,10 +50,18 @@
                                Text="Упаковка кастомных ассетов карты в аддон Garry's Mod или внутрь .bsp" />
                 </StackPanel>
 
-                <TextBlock Grid.Column="2"
-                           VerticalAlignment="Center"
-                           Style="{StaticResource MonoTextStyle}"
-                           Text="{Binding VersionText, Mode=OneWay}" />
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Margin="0,0,10,0"
+                               VerticalAlignment="Center"
+                               Style="{StaticResource MonoTextStyle}"
+                               Text="{Binding VersionText, Mode=OneWay}" />
+
+                    <Button Command="{Binding CheckForUpdatesCommand}"
+                            Content="Проверить обновления"
+                            MinWidth="0"
+                            Style="{StaticResource GhostButtonStyle}"
+                            ToolTip="Спросить GitHub о новой версии" />
+                </StackPanel>
             </Grid>
         </Border>
 
@@ -424,6 +432,121 @@
                 </StackPanel>
             </ScrollViewer>
         </Grid>
+
+        <!--  ====================  Уведомление об обновлении  ====================  -->
+        <Border Grid.Row="2"
+                Margin="14,0,14,14"
+                VerticalAlignment="Bottom"
+                Panel.ZIndex="10"
+                Visibility="{Binding IsUpdateNoticeVisible, Converter={StaticResource BooleanToVisibilityConverter}}">
+            <Border.Style>
+                <Style TargetType="Border" BasedOn="{StaticResource NoticeBorderStyle}">
+                    <Setter Property="RenderTransform">
+                        <Setter.Value>
+                            <TranslateTransform Y="16" />
+                        </Setter.Value>
+                    </Setter>
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding UpdateNoticeKind}" Value="Success">
+                            <Setter Property="BorderBrush" Value="{StaticResource SuccessBrush}" />
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding UpdateNoticeKind}" Value="Warning">
+                            <Setter Property="BorderBrush" Value="{StaticResource AccentBrush}" />
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding UpdateNoticeKind}" Value="Error">
+                            <Setter Property="BorderBrush" Value="{StaticResource ErrorBrush}" />
+                        </DataTrigger>
+                        <Trigger Property="Visibility" Value="Visible">
+                            <Trigger.EnterActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetProperty="Opacity"
+                                                         From="0"
+                                                         To="1"
+                                                         Duration="0:0:0.22" />
+                                        <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)"
+                                                         From="16"
+                                                         To="0"
+                                                         Duration="0:0:0.22">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut" />
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+            </Border.Style>
+
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!--  Индикатор состояния: цвет меняется вместе с видом уведомления  -->
+                <Ellipse Grid.Column="0"
+                         Width="10"
+                         Height="10"
+                         Margin="0,0,12,0"
+                         VerticalAlignment="Center">
+                    <Ellipse.Style>
+                        <Style TargetType="Ellipse">
+                            <Setter Property="Fill" Value="{StaticResource TextSecondaryBrush}" />
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding UpdateNoticeKind}" Value="Success">
+                                    <Setter Property="Fill" Value="{StaticResource SuccessBrush}" />
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding UpdateNoticeKind}" Value="Warning">
+                                    <Setter Property="Fill" Value="{StaticResource AccentBrush}" />
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding UpdateNoticeKind}" Value="Error">
+                                    <Setter Property="Fill" Value="{StaticResource ErrorBrush}" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Ellipse.Style>
+                </Ellipse>
+
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Style="{StaticResource NoticeTitleTextStyle}" Text="{Binding UpdateNoticeTitle}" />
+                    <TextBlock Margin="0,3,0,0"
+                               Style="{StaticResource NoticeMessageTextStyle}"
+                               Text="{Binding UpdateNoticeMessage}" />
+
+                    <ProgressBar Margin="0,8,0,0"
+                                 Maximum="100"
+                                 Value="{Binding UpdateProgress}"
+                                 Visibility="{Binding IsUpdating, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                </StackPanel>
+
+                <StackPanel Grid.Column="2"
+                            Margin="16,0,0,0"
+                            VerticalAlignment="Center"
+                            Orientation="Horizontal">
+                    <Button Margin="0,0,8,0"
+                            Command="{Binding InstallUpdateCommand}"
+                            Content="Обновить"
+                            Style="{StaticResource AccentButtonStyle}"
+                            Visibility="{Binding UpdateAvailable, Converter={StaticResource BooleanToVisibilityConverter}}" />
+
+                    <Button Margin="0,0,8,0"
+                            Command="{Binding OpenReleasePageCommand}"
+                            Content="Подробнее"
+                            MinWidth="0"
+                            Style="{StaticResource GhostButtonStyle}"
+                            Visibility="{Binding UpdateAvailable, Converter={StaticResource BooleanToVisibilityConverter}}" />
+
+                    <Button Command="{Binding DismissUpdateNoticeCommand}"
+                            Content="Понятно"
+                            MinWidth="0"
+                            Style="{StaticResource GhostButtonStyle}" />
+                </StackPanel>
+            </Grid>
+        </Border>
 
         <!--  ====================  Строка состояния  ====================  -->
         <Border Grid.Row="3"

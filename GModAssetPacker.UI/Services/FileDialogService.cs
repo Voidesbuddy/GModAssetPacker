@@ -59,6 +59,20 @@ public sealed class FileDialogService : IFileDialogService
         });
     }
 
+    /// <inheritdoc />
+    public void OpenUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return;
+        }
+
+        Process.Start(new ProcessStartInfo(url)
+        {
+            UseShellExecute = true,
+        });
+    }
+
     /// <summary>Открывает диалог в папке ранее выбранного файла, если она ещё существует.</summary>
     private static void ApplyInitialLocation(FileDialog dialog, string? initialPath)
     {

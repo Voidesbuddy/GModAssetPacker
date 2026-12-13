@@ -9,35 +9,54 @@ using GModAssetPacker.Core.Models;
 using GModAssetPacker.Core.Packers;
 using GModAssetPacker.Core.Resolvers;
 using GModAssetPacker.Core.Scanners;
+using GModAssetPacker.Core.Updates;
 using GModAssetPacker.UI.Services;
 
 namespace GModAssetPacker.UI.ViewModels;
 
 /// <summary>
 /// Главная ViewModel приложения. Связывает интерфейс с конвейером ядра:
-/// разбор карты → поиск файлов в игре → отбор того, что нужно упаковать.
+/// разбор карты → поиск файлов в игре → отбор того, что нужно упаковать,
+/// плюс проверка обновлений через GitHub.
 /// </summary>
 public sealed partial class MainViewModel : ObservableObject, IDisposable
 {
+    /// <summary>Сколько держать на экране сообщение «обновлений нет».</summary>
+    private static readonly TimeSpan NoticeAutoHideDelay = TimeSpan.FromSeconds(7);
+
     private readonly IFileDialogService _shell;
     private readonly MapScanner _mapScanner = new();
+    private readonly IUpdateChecker _updateChecker;
+    private readonly UpdateInstaller _updateInstaller;
 
     private GamePathResolver? _resolver;
     private CancellationTokenSource? _cts;
+    private CancellationTokenSource? _noticeCts;
+    private UpdateRelease? _pendingRelease;
     private bool _disposed;
+
+    /// <summary>Программа готова закрыться, чтобы установщик подменил файл.</summary>
+    public event EventHandler? RestartForUpdateRequested;
 
     /// <summary>Конструктор для дизайнера (Blend/VS) — без параметров, чтобы работал DesignInstance.</summary>
     public MainViewModel()
-        : this(new FileDialogService())
+        : this(new FileDialogService(), CreateDefaultUpdateChecker(), new UpdateInstaller())
     {
     }
 
     /// <summary>Основной конструктор: зависимости приходят извне (позже — из DI-контейнера).</summary>
-    public MainViewModel(IFileDialogService shell)
+    public MainViewModel(IFileDialogService shell, IUpdateChecker updateChecker, UpdateInstaller updateInstaller)
     {
         _shell = shell;
+        _updateChecker = updateChecker;
+        _updateInstaller = updateInstaller;
+
         Assets.CollectionChanged += OnAssetsCollectionChanged;
     }
+
+    /// <summary>Проверяльщик обновлений, которым пользуется окно.</summary>
+    private static GitHubUpdateChecker CreateDefaultUpdateChecker()
+        => new(typeof(MainViewModel).Assembly.GetName().Version ?? new Version(0, 1, 0));
 
     /// <summary>Найденные ассеты — то, что видно в таблице.</summary>
     public ObservableCollection<AssetItem> Assets { get; } = [];
@@ -576,6 +595,259 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    //  ===========================  Обновления  ===========================
+
+    /// <summary>Показано ли всплывающее уведомление внизу окна.</summary>
+    [ObservableProperty]
+    private bool _isUpdateNoticeVisible;
+
+    /// <summary>Вид уведомления — задаёт его цвет.</summary>
+    [ObservableProperty]
+    private NoticeKind _updateNoticeKind = NoticeKind.Info;
+
+    /// <summary>Заголовок уведомления.</summary>
+    [ObservableProperty]
+    private string _updateNoticeTitle = string.Empty;
+
+    /// <summary>Текст уведомления.</summary>
+    [ObservableProperty]
+    private string _updateNoticeMessage = string.Empty;
+
+    /// <summary>Найдено обновление: показываем кнопки «Обновить» и «Подробнее».</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(InstallUpdateCommand))]
+    private bool _updateAvailable;
+
+    /// <summary>Идёт проверка обновлений.</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(CheckForUpdatesCommand))]
+    private bool _isCheckingForUpdates;
+
+    /// <summary>Идёт скачивание и подготовка обновления.</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(CheckForUpdatesCommand))]
+    [NotifyCanExecuteChangedFor(nameof(InstallUpdateCommand))]
+    private bool _isUpdating;
+
+    /// <summary>Прогресс скачивания обновления, 0..100.</summary>
+    [ObservableProperty]
+    private double _updateProgress;
+
+    //  ===========================  Команды: обновления  ===========================
+
+    /// <summary>
+    /// Спрашивает GitHub о последнем релизе и показывает уведомление внизу окна.
+    /// </summary>
+    /// <remarks>
+    /// Вызывается автоматически через пять секунд после запуска и вручную кнопкой в шапке.
+    /// Исключений не бросает: неудачная проверка — это тоже уведомление.
+    /// </remarks>
+    [RelayCommand(CanExecute = nameof(CanCheckForUpdates))]
+    private async Task CheckForUpdatesAsync(CancellationToken cancellationToken)
+    {
+        IsCheckingForUpdates = true;
+
+        try
+        {
+            var result = await _updateChecker.CheckAsync(cancellationToken).ConfigureAwait(true);
+
+            _pendingRelease = result.Release;
+            UpdateAvailable = result.HasUpdate;
+
+            switch (result.Status)
+            {
+                case UpdateCheckStatus.UpdateAvailable when result.Release is { } release:
+                    UpdateNoticeKind = NoticeKind.Warning;
+                    UpdateNoticeTitle = $"Доступна версия {release.Version}";
+                    UpdateNoticeMessage = release.CanDownload
+                        ? $"У вас {result.CurrentVersion}. Архив {release.SizeText} — можно обновиться прямо отсюда."
+                        : $"У вас {result.CurrentVersion}. Скачать можно на странице релиза.";
+                    break;
+
+                case UpdateCheckStatus.UpToDate:
+                    UpdateNoticeKind = NoticeKind.Success;
+                    UpdateNoticeTitle = "Обновлений нет";
+                    UpdateNoticeMessage = result.Message;
+                    break;
+
+                default:
+                    UpdateNoticeKind = NoticeKind.Error;
+                    UpdateNoticeTitle = "Не удалось проверить обновления";
+                    UpdateNoticeMessage = result.Message;
+                    break;
+            }
+
+            ShowNotice(autoHide: result.Status == UpdateCheckStatus.UpToDate);
+        }
+        catch (OperationCanceledException)
+        {
+            // Проверку отменили — уведомление не показываем.
+        }
+        finally
+        {
+            IsCheckingForUpdates = false;
+        }
+    }
+
+    /// <summary>
+    /// Скачивает обновление, распаковывает его и передаёт эстафету скрипту замены.
+    /// </summary>
+    /// <remarks>
+    /// Работающий <c>.exe</c> нельзя перезаписать на месте, поэтому после запуска скрипта
+    /// приложение закрывается: скрипт дождётся выхода, подменит файл и запустит новую версию.
+    /// </remarks>
+    [RelayCommand(CanExecute = nameof(CanInstallUpdate))]
+    private async Task InstallUpdateAsync(CancellationToken cancellationToken)
+    {
+        if (_pendingRelease is null)
+        {
+            return;
+        }
+
+        IsUpdating = true;
+        UpdateNoticeKind = NoticeKind.Info;
+        UpdateNoticeTitle = "Обновление";
+        UpdateNoticeMessage = "Скачиваем архив…";
+        UpdateProgress = 0;
+
+        try
+        {
+            var progress = new Progress<double>(value =>
+            {
+                UpdateProgress = value * 100;
+                UpdateNoticeMessage = $"Скачано {value:P0}";
+            });
+
+            var archive = await _updateInstaller
+                .DownloadAsync(_pendingRelease, UpdateInstaller.DefaultDownloadDirectory, progress, cancellationToken)
+                .ConfigureAwait(true);
+
+            UpdateNoticeTitle = "Установка";
+            UpdateNoticeMessage = "Распаковываем…";
+
+            var updateDirectory = GetUpdateDirectory();
+            var newExecutable = await Task
+                .Run(() => UpdateInstaller.Extract(archive, updateDirectory), cancellationToken)
+                .ConfigureAwait(true);
+
+            var currentExecutable = Environment.ProcessPath;
+
+            if (string.IsNullOrEmpty(currentExecutable))
+            {
+                throw new InvalidOperationException("Не удалось определить путь к запущенному файлу программы.");
+            }
+
+            var script = UpdateInstaller.WriteScript(
+                new UpdaterScript(
+                    currentExecutable,
+                    newExecutable,
+                    Environment.ProcessId,
+                    RestartApplication: true,
+                    FallbackDirectory: UpdateInstaller.DefaultDownloadDirectory),
+                updateDirectory);
+
+            UpdateNoticeTitle = "Почти готово";
+            UpdateNoticeMessage = "Программа закроется, заменит файл и запустится заново.";
+            UpdateNoticeKind = NoticeKind.Success;
+
+            UpdateInstaller.Run(script);
+
+            // Даём уведомлению мелькнуть и уступаем место установщику.
+            await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(true);
+            RestartForUpdateRequested?.Invoke(this, EventArgs.Empty);
+        }
+        catch (OperationCanceledException)
+        {
+            UpdateNoticeKind = NoticeKind.Info;
+            UpdateNoticeTitle = "Обновление отменено";
+            UpdateNoticeMessage = "Можно повторить позже.";
+        }
+        catch (Exception ex)
+        {
+            UpdateNoticeKind = NoticeKind.Error;
+            UpdateNoticeTitle = "Не удалось обновиться";
+            UpdateNoticeMessage = ex.Message;
+        }
+        finally
+        {
+            IsUpdating = false;
+        }
+    }
+
+    /// <summary>Открывает страницу релиза в браузере.</summary>
+    [RelayCommand]
+    private void OpenReleasePage()
+    {
+        var url = _pendingRelease?.ReleaseUrl;
+
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            url = $"https://github.com/{GitHubUpdateChecker.DefaultRepository}/releases";
+        }
+
+        _shell.OpenUrl(url);
+    }
+
+    /// <summary>Скрывает уведомление.</summary>
+    [RelayCommand]
+    private void DismissUpdateNotice()
+    {
+        _noticeCts?.Cancel();
+        IsUpdateNoticeVisible = false;
+    }
+
+    /// <summary>Показывает уведомление; при <paramref name="autoHide"/> прячет его через несколько секунд.</summary>
+    private void ShowNotice(bool autoHide)
+    {
+        IsUpdateNoticeVisible = true;
+
+        _noticeCts?.Cancel();
+        _noticeCts?.Dispose();
+        _noticeCts = null;
+
+        if (!autoHide)
+        {
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _noticeCts = cts;
+
+        _ = Task.Run(
+            async () =>
+            {
+                try
+                {
+                    await Task.Delay(NoticeAutoHideDelay, cts.Token).ConfigureAwait(false);
+
+                    var dispatcher = System.Windows.Application.Current?.Dispatcher;
+
+                    if (dispatcher is not null)
+                    {
+                        await dispatcher.InvokeAsync(() => IsUpdateNoticeVisible = false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Уведомление закрыли или заменили — ничего делать не нужно.
+                }
+            },
+            cts.Token);
+    }
+
+    /// <summary>Папка для распакованного обновления и скрипта замены.</summary>
+    private static string GetUpdateDirectory()
+        => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "GModAssetPacker",
+            "update");
+
+    //  ===========================  Условия доступности команд  ===========================
+
+    private bool CanCheckForUpdates() => !IsCheckingForUpdates && !IsUpdating;
+
+    private bool CanInstallUpdate() => UpdateAvailable && !IsUpdating && _pendingRelease is { CanDownload: true };
+
     //  ===========================  Условия доступности команд  ===========================
 
     private bool CanScan() => !IsBusy && !string.IsNullOrWhiteSpace(SourcePath);
@@ -608,6 +880,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _disposed = true;
         Assets.CollectionChanged -= OnAssetsCollectionChanged;
         _cts?.Dispose();
+
+        _noticeCts?.Cancel();
+        _noticeCts?.Dispose();
+        _noticeCts = null;
+
+        _updateInstaller.Dispose();
+
+        if (_updateChecker is IDisposable disposableChecker)
+        {
+            disposableChecker.Dispose();
+        }
+
         ResetResolver();
     }
 }

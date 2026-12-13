@@ -20,4 +20,7 @@ public interface IFileDialogService
 
     /// <summary>Открывает проводник с выделением указанного файла или папки.</summary>
     void RevealInExplorer(string path);
+
+    /// <summary>Открывает ссылку в браузере по умолчанию.</summary>
+    void OpenUrl(string url);
 }

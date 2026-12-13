@@ -16,8 +16,13 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using GModAssetPacker.Core.Models;
+using GModAssetPacker.Core.Updates;
+using GModAssetPacker.UI.Services;
 using GModAssetPacker.UI.ViewModels;
 using GModAssetPacker.UI.Views;
+
+// Псевдоним: System.Windows.Shapes.Path конфликтует с System.IO.Path.
+using Ellipse = System.Windows.Shapes.Ellipse;
 
 const double Width = 1180;
 const double Height = 720;
@@ -86,7 +91,7 @@ var thread = new Thread(() =>
         var listView = FindAll<ListView>(host).Single();
         var gridViewHeaders = FindAll<GridViewColumnHeader>(host).ToList();
 
-        Check(buttons.Count >= 9, $"кнопок в дереве: {buttons.Count}");
+        Check(buttons.Count >= 13, $"кнопок в дереве: {buttons.Count}");
         Check(textBoxes.Count == 3, $"полей ввода: {textBoxes.Count} (источник, игра, результат)");
         Check(checkBoxes.Count == 5, $"флажков: {checkBoxes.Count}");
         Check(radioButtons.Count == 2, $"переключателей: {radioButtons.Count}");
@@ -105,12 +110,17 @@ var thread = new Thread(() =>
         Check(input.Template.FindName("PART_ContentHost", input) is not null,
             "у поля ввода есть PART_ContentHost (каретка и ввод будут работать)");
 
-        var progress = FindAll<ProgressBar>(host).Single();
+        var progressBars = FindAll<ProgressBar>(host).ToList();
+        Check(progressBars.Count >= 2, $"прогресс-баров: {progressBars.Count} (строка состояния и уведомление)");
+
+        var progress = progressBars[0];
         Check(progress.Template.FindName("PART_Indicator", progress) is not null,
             "у прогресс-бара есть PART_Indicator");
 
-        var logo = FindAll<Image>(host).Single();
-        Check(logo.Source is DrawingImage, "логотип подставлен из Assets/Logo.xaml");
+        var images = FindAll<Image>(host).ToList();
+        Check(images.Count == 1 && images[0].Source is DrawingImage, "логотип подставлен из Assets/Logo.xaml");
+
+        Check(FindAll<Ellipse>(host).Any(), "в уведомлении есть индикатор состояния");
 
         Console.WriteLine("4. Рендер превью без показа окна");
         var bitmap = new RenderTargetBitmap((int)Width, (int)Height, 96, 96, PixelFormats.Pbgra32);
@@ -202,7 +212,10 @@ var thread = new Thread(() =>
         viewModel.ClearAssetsCommand.Execute(null);
         Check(viewModel.TotalCount == 0, "очистка списка");
 
-        Console.WriteLine("7. Модель AssetItem");
+        Console.WriteLine("7. Уведомление об обновлении (подставной проверяльщик, без сети)");
+        UpdateNotice();
+
+        Console.WriteLine("8. Модель AssetItem");
         var asset = new AssetItem
         {
             LogicalPath = @"Materials\Models\Props_C17\Canister01A.VMT",
@@ -338,6 +351,63 @@ static IEnumerable<T> FindAll<T>(DependencyObject root) where T : DependencyObje
             yield return descendant;
         }
     }
+}
+
+// Проверяет уведомление об обновлении на подставном проверяльщике: сеть не нужна,
+// потому что проверяльщик возвращает заранее заданный результат.
+static void UpdateNotice()
+{
+    var current = new Version(0, 1, 0);
+
+    var release = new UpdateRelease(
+        new Version(0, 2, 0),
+        "v0.2.0",
+        "GMod Asset Packer 0.2.0",
+        "Описание изменений",
+        "https://github.com/Voidesbuddy/GModAssetPacker/releases/tag/v0.2.0",
+        "https://github.com/Voidesbuddy/GModAssetPacker/releases/download/v0.2.0/GModAssetPacker-0.2.0-win-x64.zip",
+        "GModAssetPacker-0.2.0-win-x64.zip",
+        350_000,
+        DateTimeOffset.Now);
+
+    // 1. Есть обновление.
+    var withUpdate = Create(new StubUpdateChecker(current, UpdateCheckResult.UpdateAvailable(release, current)));
+    RunCheck(withUpdate);
+
+    Check(withUpdate.IsUpdateNoticeVisible, "уведомление показано");
+    Check(withUpdate.UpdateAvailable, "обновление отмечено как доступное");
+    Check(withUpdate.UpdateNoticeKind == NoticeKind.Warning, "вид уведомления — предупреждение");
+    Check(withUpdate.UpdateNoticeTitle.Contains("0.2.0", StringComparison.Ordinal),
+        $"в заголовке версия: «{withUpdate.UpdateNoticeTitle}»");
+    Check(withUpdate.InstallUpdateCommand.CanExecute(null), "кнопка «Обновить» доступна");
+    Check(!string.IsNullOrWhiteSpace(withUpdate.UpdateNoticeMessage), "текст уведомления заполнен");
+
+    withUpdate.DismissUpdateNoticeCommand.Execute(null);
+    Check(!withUpdate.IsUpdateNoticeVisible, "уведомление скрывается кнопкой «Понятно»");
+
+    // 2. Обновлений нет.
+    var upToDate = Create(new StubUpdateChecker(current, UpdateCheckResult.UpToDate(current)));
+    RunCheck(upToDate);
+
+    Check(upToDate.IsUpdateNoticeVisible, "уведомление об отсутствии обновлений показано");
+    Check(!upToDate.UpdateAvailable, "обновление не предлагается");
+    Check(upToDate.UpdateNoticeKind == NoticeKind.Success, "вид уведомления — успех");
+    Check(!upToDate.InstallUpdateCommand.CanExecute(null), "кнопка «Обновить» скрыта");
+
+    // 3. Проверка не удалась.
+    var failed = Create(new StubUpdateChecker(current, UpdateCheckResult.Failed(current, "Нет сети")));
+    RunCheck(failed);
+
+    Check(failed.IsUpdateNoticeVisible, "уведомление об ошибке показано");
+    Check(failed.UpdateNoticeKind == NoticeKind.Error, "вид уведомления — ошибка");
+    Check(failed.UpdateNoticeMessage.Contains("Нет сети", StringComparison.Ordinal), "текст ошибки доходит до интерфейса");
+    Check(!failed.UpdateAvailable, "обновление не предлагается при ошибке");
+
+    static MainViewModel Create(IUpdateChecker checker)
+        => new(new FileDialogService(), checker, new UpdateInstaller());
+
+    static void RunCheck(MainViewModel viewModel)
+        => viewModel.CheckForUpdatesCommand.ExecuteAsync(null).GetAwaiter().GetResult();
 }
 
 // Поднимается от каталога сборки к корню решения (там лежит .slnx).
@@ -551,4 +621,13 @@ static void GenerateBanner(DrawingImage logo, string destinationPath)
 
     using var file = File.Create(destinationPath);
     encoder.Save(file);
+}
+
+/// <summary>Проверяльщик обновлений с заранее заданным ответом: проверяет уведомление без сети.</summary>
+internal sealed class StubUpdateChecker(Version currentVersion, UpdateCheckResult result) : IUpdateChecker
+{
+    public Version CurrentVersion { get; } = currentVersion;
+
+    public Task<UpdateCheckResult> CheckAsync(CancellationToken cancellationToken = default)
+        => Task.FromResult(result);
 }

@@ -31,10 +31,14 @@ GModAssetPacker.slnx
 │   │   ├── MaterialDependencyScanner.cs  .vmt → .vtf и Patch.include
 │   │   └── AssetResolutionService.cs     простановка статусов + зависимости
 │   ├── Filters/                     StockContentFilter, AssetTypeFilter
-│   └── Packers/
-│       ├── PackContracts.cs         PackSource, PackProgress, PackResult
-│       ├── AddonFolderPacker.cs     раскладка в папку аддона + addon.json
-│       └── BspPakPacker.cs          встраивание в LUMP_PAKFILE без сжатия
+│   ├── Packers/
+│   │   ├── PackContracts.cs         PackSource, PackProgress, PackResult
+│   │   ├── AddonFolderPacker.cs     раскладка в папку аддона + addon.json
+│   │   └── BspPakPacker.cs          встраивание в LUMP_PAKFILE без сжатия
+│   └── Updates/
+│       ├── UpdateModels.cs          версия из тега, результат проверки
+│       ├── GitHubUpdateChecker.cs   запрос к /releases/latest
+│       └── UpdateInstaller.cs       скачивание, распаковка, скрипт замены .exe
 ├── GModAssetPacker.UI/              net10.0-windows, WPF Application
 │   ├── Views/                       MainWindow.xaml
 │   ├── ViewModels/                  MainViewModel (source generators)
@@ -79,6 +83,24 @@ GModAssetPacker.slnx
 5. **Статусы.** `Найден` — есть в кастомном контенте, надо упаковывать; `Стандартный` — есть в базовой игре,
    упаковывать не нужно; `Не найден` — ссылка битая.
 
+## Обновление
+
+Через пять секунд после запуска программа спрашивает GitHub о последнем релизе
+(`/releases/latest`, без авторизации) и показывает всплывающее уведомление внизу окна:
+
+| Что нашлось | Уведомление |
+|---|---|
+| Версия новее | «Доступна версия 0.3.0» + кнопки «Обновить» и «Подробнее», висит до закрытия |
+| Версия та же | «Обновлений нет», само скрывается через 7 секунд |
+| Нет сети или GitHub недоступен | «Не удалось проверить обновления» с текстом ошибки |
+
+Кнопка **«Обновить»** скачивает архив релиза, распаковывает его и запускает скрипт замены.
+Сам себя работающий `.exe` перезаписать не может — Windows держит файл открытым, — поэтому программа
+закрывается, а скрипт PowerShell ждёт завершения процесса, копирует новый файл поверх старого и запускает
+программу заново. Если прав на запись нет, вместо перезапуска открывается папка со скачанным архивом.
+
+Проверку можно запустить вручную кнопкой «Проверить обновления» в шапке окна.
+
 ### Решения, которые стоит знать
 
 - **`ValveKeyValue` не принимает несколько корневых объектов**, а VMF — это последовательность блоков
@@ -96,9 +118,12 @@ GModAssetPacker.slnx
 ```powershell
 dotnet build GModAssetPacker.slnx
 
-# 88 проверок ядра на настоящих файлах: VMF, синтетический BSP, VPK, резолвер, VMT, фильтры
+# 108 проверок ядра на настоящих файлах: VMF, синтетический BSP, VPK, резолвер, VMT, фильтры, упаковка, обновления
 dotnet build tools/CoreSmoke/CoreSmoke.csproj
 tools/CoreSmoke/bin/Debug/net10.0/CoreSmoke.exe
+
+# Проверка обращения к настоящему GitHub (нужна сеть, по умолчанию не запускается)
+tools/CoreSmoke/bin/Debug/net10.0/CoreSmoke.exe --live-update-check
 
 # Проверка XAML, логики ViewModel + рендер превью в docs/ui-preview.png
 dotnet build tools/XamlSmoke/XamlSmoke.csproj
@@ -118,10 +143,11 @@ tools/XamlSmoke/bin/Debug/net10.0-windows/XamlSmoke.exe
 - **Этап 1** — структура решения, модели, каркас ViewModel, тёмная тема, макет окна. ✔
 - **Этап 2** — разбор VMF и BSP, поиск по папкам и VPK, зависимости материалов, фильтры, счётчики и отмена. ✔
 - **Этап 3** — упаковка: папка аддона с `addon.json` и встраивание в `LUMP_PAKFILE` без сжатия. ✔
-- **Этап 4** — иконка приложения из вектора, публикация готового `.exe`. ✔
+- **Этап 4** — иконка приложения из вектора, публикация готового `.exe`, автообновление через GitHub
+  с проверкой при запуске и уведомлением внизу окна. ✔
 
 Что осталось на будущее: `DataGrid` вместо `ListView`, разбор `scripts/game_sounds*.txt` для звуков-скриптов,
-drag&drop карты в окно.
+drag&drop карты в окно, CI на GitHub Actions.
 
 ### Публикация
 

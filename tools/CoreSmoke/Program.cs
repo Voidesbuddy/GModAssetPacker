@@ -1,6 +1,9 @@
 // Проверки ядра на настоящих файлах: VMF пишется как текст, BSP собирается побайтно по формату Source.
 // Фикстуры создаются в .tmp рядом с решением и удаляются после прогона.
+using System.Diagnostics;
 using System.IO.Compression;
+using System.Net;
+using System.Net.Http;
 using System.Text;
 using GModAssetPacker.Core.Filters;
 using GModAssetPacker.Core.Models;
@@ -8,6 +11,7 @@ using GModAssetPacker.Core.Packers;
 using GModAssetPacker.Core.Resolvers;
 using GModAssetPacker.Core.Scanners;
 using GModAssetPacker.Core.Scanners.Bsp;
+using GModAssetPacker.Core.Updates;
 
 var failures = 0;
 var root = Path.Combine(FindRepositoryRoot(), ".tmp", "core-smoke");
@@ -47,6 +51,18 @@ try
     Console.WriteLine();
     Console.WriteLine("=== 7. Упаковка ===");
     await PackingAsync();
+
+    Console.WriteLine();
+    Console.WriteLine("=== 8. Обновления ===");
+    await UpdatesAsync();
+
+    // Обращение к настоящему GitHub — только по явному запросу, чтобы обычный прогон не зависел от сети.
+    if (args.Contains("--live-update-check"))
+    {
+        Console.WriteLine();
+        Console.WriteLine("=== 9. Живая проверка обновлений (нужна сеть) ===");
+        await LiveUpdateCheckAsync();
+    }
 }
 catch (Exception ex)
 {
@@ -513,6 +529,122 @@ async Task PackingAsync()
     }
 }
 
+async Task UpdatesAsync()
+{
+    // 1. Разбор версий из тегов.
+    Check(ReleaseVersion.TryParse("v0.2.0", out var tag1) && tag1 == new Version(0, 2, 0, 0), "тег v0.2.0");
+    Check(ReleaseVersion.TryParse("0.2", out var tag2) && tag2 == new Version(0, 2, 0, 0), "тег без «v» и без патча");
+    Check(ReleaseVersion.TryParse("v1.0.0-beta.1", out var tag3) && tag3 == new Version(1, 0, 0, 0), "предрелизный хвост отброшен");
+    Check(!ReleaseVersion.TryParse("nightly", out _), "нечисловой тег не разбирается");
+
+    // 2. Разбор ответа GitHub.
+    var json = Fixtures.GitHubReleaseJson("v0.2.0", "GModAssetPacker-0.2.0-win-x64.zip", 350_000);
+    var release = GitHubUpdateChecker.ParseRelease(json);
+
+    Check(release is not null, "ответ GitHub разобран");
+    Equal(new Version(0, 2, 0, 0), release!.Version, "версия из тега");
+    Equal("GModAssetPacker-0.2.0-win-x64.zip", release.AssetName, "имя архива");
+    Check(release.DownloadUrl?.EndsWith(".zip", StringComparison.Ordinal) == true, "ссылка на архив найдена");
+    Check(release.CanDownload && release.SizeText.Contains("КБ", StringComparison.Ordinal), $"размер архива: {release.SizeText}");
+
+    // 3. Обновление есть.
+    using var updatable = new GitHubUpdateChecker(new Version(0, 1, 0), "test/repo", new StubHandler(_ => Json(json)));
+    var found = await updatable.CheckAsync();
+
+    Check(found.Status == UpdateCheckStatus.UpdateAvailable && found.HasUpdate, "обновление найдено");
+    Equal(new Version(0, 1, 0, 0), found.CurrentVersion, "текущая версия сохранена в отчёте");
+
+    // 4. Версии совпали.
+    using var current = new GitHubUpdateChecker(new Version(0, 2, 0), "test/repo", new StubHandler(_ => Json(json)));
+    Check((await current.CheckAsync()).Status == UpdateCheckStatus.UpToDate, "та же версия — обновлений нет");
+
+    // 5. Ошибка сети не превращается в исключение.
+    using var broken = new GitHubUpdateChecker(new Version(0, 1, 0), "test/repo",
+        new StubHandler(_ => throw new HttpRequestException("нет сети")));
+    var brokenResult = await broken.CheckAsync();
+
+    Check(brokenResult.Status == UpdateCheckStatus.Failed, "ошибка сети даёт статус Failed");
+    Check(brokenResult.Message.Contains("нет сети", StringComparison.Ordinal), "текст ошибки сохранён");
+    Check(!brokenResult.HasUpdate, "при ошибке обновление не предлагается");
+
+    // 6. Релизов ещё нет.
+    using var empty = new GitHubUpdateChecker(new Version(0, 1, 0), "test/repo",
+        new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.NotFound)));
+    Check((await empty.CheckAsync()).Status == UpdateCheckStatus.UpToDate, "404 трактуется как «релизов нет»");
+
+    // 7. Скачивание архива обновления.
+    var zipBytes = Fixtures.BuildZip(("GModAssetPacker.exe", "NEW-EXE"u8.ToArray()));
+    using var installer = new UpdateInstaller(new StubHandler(_ => Binary(zipBytes)));
+
+    var downloadDirectory = Path.Combine(root, "update-download");
+    var downloaded = await installer.DownloadAsync(release, downloadDirectory);
+
+    Check(File.Exists(downloaded), "архив скачан");
+    Equal(zipBytes.Length, (int)new FileInfo(downloaded).Length, "размер скачанного совпал");
+
+    // 8. Распаковка.
+    var extractDirectory = Path.Combine(root, "update-extract");
+    var newExecutable = UpdateInstaller.Extract(downloaded, extractDirectory);
+
+    Check(File.Exists(newExecutable), "исполняемый файл распакован");
+    Equal("NEW-EXE", await File.ReadAllTextAsync(newExecutable), "содержимое распакованного файла");
+
+    // 9. Скрипт замены: содержимое.
+    var installedDirectory = Path.Combine(root, "update-installed");
+    Directory.CreateDirectory(installedDirectory);
+
+    var targetExecutable = Path.Combine(installedDirectory, "GModAssetPacker.exe");
+    await File.WriteAllTextAsync(targetExecutable, "OLD-EXE");
+
+    // Берём PID уже завершившегося процесса: скрипт не должен ждать впустую.
+    var finished = Process.Start(new ProcessStartInfo("cmd.exe", "/c exit") { CreateNoWindow = true })!;
+    finished.WaitForExit();
+
+    var script = UpdateInstaller.WriteScript(
+        new UpdaterScript(targetExecutable, newExecutable, finished.Id, RestartApplication: false, FallbackDirectory: downloadDirectory),
+        Path.Combine(root, "update-script"));
+
+    var scriptText = await File.ReadAllTextAsync(script);
+
+    Check(scriptText.Contains(targetExecutable, StringComparison.Ordinal), "в скрипте путь к заменяемому файлу");
+    Check(scriptText.Contains("Copy-Item", StringComparison.Ordinal), "скрипт копирует новый файл");
+    Check(scriptText.Contains("# перезапуск отключён", StringComparison.Ordinal), "перезапуск отключён в тестовом режиме");
+    Check(scriptText.Contains("Get-Process -Id $targetPid", StringComparison.Ordinal), "скрипт ждёт завершения процесса");
+
+    // 10. Скрипт действительно выполняется: ждёт процесс и подменяет файл.
+    var run = Process.Start(new ProcessStartInfo("powershell.exe")
+    {
+        CreateNoWindow = true,
+        UseShellExecute = false,
+        ArgumentList = { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script },
+    })!;
+
+    run.WaitForExit(30_000);
+
+    Equal("NEW-EXE", await File.ReadAllTextAsync(targetExecutable), "скрипт заменил исполняемый файл");
+    Check(!File.Exists(script), "скрипт удалил себя после работы");
+}
+
+/// <summary>Проверка против настоящего GitHub: по умолчанию не запускается, включается ключом.</summary>
+async Task LiveUpdateCheckAsync()
+{
+    // Нарочно «старая» версия: так видно, что механизм находит реальный релиз.
+    using var checker = new GitHubUpdateChecker(new Version(0, 1, 0));
+    var result = await checker.CheckAsync();
+
+    Console.WriteLine($"   статус: {result.Status}");
+    Console.WriteLine($"   сообщение: {result.Message}");
+
+    if (result.Release is { } release)
+    {
+        Console.WriteLine($"   релиз: {release.TagName}, архив: {release.AssetName} ({release.SizeText})");
+        Console.WriteLine($"   ссылка: {release.DownloadUrl}");
+    }
+
+    Check(result.Status == UpdateCheckStatus.UpdateAvailable, "GitHub сообщил о новой версии");
+    Check(result.Release?.CanDownload == true, "у релиза есть архив для скачивания");
+}
+
 //  ============================  Утилиты  ============================
 
 void Check(bool condition, string what)
@@ -530,6 +662,14 @@ void Check(bool condition, string what)
 
 void Equal(object? expected, object? actual, string what)
     => Check(Equals(expected, actual), Equals(expected, actual) ? what : $"{what} (ожидалось «{expected}», получено «{actual}»)");
+
+/// <summary>Ответ GitHub с телом JSON.</summary>
+static HttpResponseMessage Json(string body)
+    => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+
+/// <summary>Ответ с бинарным телом — так отдаётся архив обновления.</summary>
+static HttpResponseMessage Binary(byte[] data)
+    => new(HttpStatusCode.OK) { Content = new ByteArrayContent(data) };
 
 /// <summary>Поднимается от каталога сборки к корню решения (там лежит .slnx).</summary>
 static string FindRepositoryRoot()
@@ -862,6 +1002,45 @@ internal static class Fixtures
         stream.WriteByte(0);
     }
 
+    /// <summary>Ответ GitHub о релизе в том виде, в каком его отдаёт API.</summary>
+    public static string GitHubReleaseJson(string tag, string assetName, long assetSize)
+        => $$"""
+        {
+          "tag_name": "{{tag}}",
+          "name": "GMod Asset Packer {{tag.TrimStart('v')}}",
+          "body": "Заметки о выпуске",
+          "html_url": "https://github.com/Voidesbuddy/GModAssetPacker/releases/tag/{{tag}}",
+          "published_at": "2026-12-13T18:00:00Z",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "{{assetName}}",
+              "browser_download_url": "https://github.com/Voidesbuddy/GModAssetPacker/releases/download/{{tag}}/{{assetName}}",
+              "size": {{assetSize}}
+            }
+          ]
+        }
+        """;
+
+    /// <summary>Собирает ZIP с одним файлом — используется как «архив обновления».</summary>
+    public static byte[] BuildZip(params (string Name, byte[] Data)[] entries)
+    {
+        using var memory = new MemoryStream();
+
+        using (var archive = new ZipArchive(memory, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var (name, data) in entries)
+            {
+                var entry = archive.CreateEntry(name, CompressionLevel.Optimal);
+                using var stream = entry.Open();
+                stream.Write(data);
+            }
+        }
+
+        return memory.ToArray();
+    }
+
     private static string GetVpkPartPath(string dirPath)
     {
         var name = Path.GetFileName(dirPath);
@@ -870,5 +1049,18 @@ internal static class Fixtures
             : Path.GetFileNameWithoutExtension(name);
 
         return Path.Combine(Path.GetDirectoryName(dirPath)!, $"{prefix}_000.vpk");
+    }
+}
+
+/// <summary>Подменяет транспорт HttpClient: позволяет проверить сетевую логику без сети.</summary>
+internal sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+{
+    /// <summary>Адреса, к которым обращались. Нужны, чтобы убедиться в правильном URL.</summary>
+    public List<string> RequestedUris { get; } = [];
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        RequestedUris.Add(request.RequestUri?.ToString() ?? string.Empty);
+        return Task.FromResult(responder(request));
     }
 }
