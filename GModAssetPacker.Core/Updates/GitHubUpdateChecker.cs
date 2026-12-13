@@ -85,7 +85,7 @@ public sealed class GitHubUpdateChecker : IUpdateChecker, IDisposable
 
             return release.Version > CurrentVersion
                 ? UpdateCheckResult.UpdateAvailable(release, CurrentVersion)
-                : UpdateCheckResult.UpToDate(CurrentVersion, $"Установлена последняя версия — {CurrentVersion}.");
+                : UpdateCheckResult.UpToDate(CurrentVersion, $"Установлена последняя версия — {CurrentVersion.ToString(3)}.");
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

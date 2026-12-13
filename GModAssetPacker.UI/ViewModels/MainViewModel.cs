@@ -658,10 +658,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             {
                 case UpdateCheckStatus.UpdateAvailable when result.Release is { } release:
                     UpdateNoticeKind = NoticeKind.Warning;
-                    UpdateNoticeTitle = $"Доступна версия {release.Version}";
+                    UpdateNoticeTitle = $"Доступна версия {release.VersionText}";
                     UpdateNoticeMessage = release.CanDownload
-                        ? $"У вас {result.CurrentVersion}. Архив {release.SizeText} — можно обновиться прямо отсюда."
-                        : $"У вас {result.CurrentVersion}. Скачать можно на странице релиза.";
+                        ? $"У вас {result.CurrentVersion.ToString(3)}. Архив {release.SizeText} — можно обновиться прямо отсюда."
+                        : $"У вас {result.CurrentVersion.ToString(3)}. Скачать можно на странице релиза.";
                     break;
 
                 case UpdateCheckStatus.UpToDate:

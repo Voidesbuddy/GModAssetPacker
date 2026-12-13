@@ -34,6 +34,9 @@ public sealed record UpdateRelease(
     long AssetSize,
     DateTimeOffset? PublishedAt)
 {
+    /// <summary>Версия для показа человеку: три компонента, без служебного четвёртого.</summary>
+    public string VersionText => Version.ToString(3);
+
     /// <summary>Есть ли приложенный архив — без него обновиться автоматически нельзя.</summary>
     public bool CanDownload => !string.IsNullOrWhiteSpace(DownloadUrl);
 
@@ -71,7 +74,7 @@ public sealed record UpdateCheckResult(
             UpdateCheckStatus.UpdateAvailable,
             release,
             current,
-            $"Доступна версия {release.Version}, у вас {current}.");
+            $"Доступна версия {release.VersionText}, у вас {current.ToString(3)}.");
 
     /// <summary>Создаёт результат «обновлений нет».</summary>
     public static UpdateCheckResult UpToDate(Version current, string? message = null)
@@ -79,7 +82,7 @@ public sealed record UpdateCheckResult(
             UpdateCheckStatus.UpToDate,
             null,
             current,
-            message ?? $"Установлена последняя версия — {current}.");
+            message ?? $"Установлена последняя версия — {current.ToString(3)}.");
 
     /// <summary>Создаёт результат «проверить не удалось».</summary>
     public static UpdateCheckResult Failed(Version current, string message)
