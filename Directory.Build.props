@@ -1,0 +1,27 @@
+<Project>
+
+  <!-- Общие свойства для всех проектов решения. TFM задаётся в каждом .csproj отдельно. -->
+  <PropertyGroup>
+    <LangVersion>14.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+
+    <!-- Качество кода -->
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+
+    <!-- Метаданные сборки -->
+    <Version>0.1.0</Version>
+    <Product>GMod Asset Packer</Product>
+    <Company>GModAssetPacker</Company>
+    <NeutralLanguage>ru</NeutralLanguage>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+
+    <!-- Воспроизводимость -->
+    <Deterministic>true</Deterministic>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+
+</Project>

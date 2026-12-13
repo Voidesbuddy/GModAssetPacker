@@ -1,0 +1,18 @@
+<Application x:Class="GModAssetPacker.UI.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             mc:Ignorable="d">
+    <!-- StartupUri не используется: главное окно создаётся в App.OnStartup (composition root). -->
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <!-- Палитра и стили контролов: один словарь, чтобы окно открывалось в Blend без ошибок. -->
+                <ResourceDictionary Source="Styles/Theme.xaml" />
+                <!-- Векторный логотип приложения как DrawingImage. -->
+                <ResourceDictionary Source="Assets/Logo.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

@@ -1,0 +1,16 @@
+<Project>
+
+  <!-- Central Package Management: версии пакетов только здесь, в проектах - без версии. -->
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- MVVM: source generators [ObservableProperty] / [RelayCommand] на partial-свойствах (C# 13+). -->
+    <PackageVersion Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+
+    <!-- Парсинг VMF/VMT (KeyValues): тот же формат, что использует ValveResourceFormat. -->
+    <PackageVersion Include="ValveKeyValue" Version="0.80.0.542" />
+  </ItemGroup>
+
+</Project>

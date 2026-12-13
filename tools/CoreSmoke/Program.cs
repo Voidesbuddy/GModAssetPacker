@@ -1,0 +1,874 @@
+// Проверки ядра на настоящих файлах: VMF пишется как текст, BSP собирается побайтно по формату Source.
+// Фикстуры создаются в .tmp рядом с решением и удаляются после прогона.
+using System.IO.Compression;
+using System.Text;
+using GModAssetPacker.Core.Filters;
+using GModAssetPacker.Core.Models;
+using GModAssetPacker.Core.Packers;
+using GModAssetPacker.Core.Resolvers;
+using GModAssetPacker.Core.Scanners;
+using GModAssetPacker.Core.Scanners.Bsp;
+
+var failures = 0;
+var root = Path.Combine(FindRepositoryRoot(), ".tmp", "core-smoke");
+
+if (Directory.Exists(root))
+{
+    Directory.Delete(root, recursive: true);
+}
+
+Directory.CreateDirectory(root);
+
+try
+{
+    Console.WriteLine("=== 1. Нормализация путей ===");
+    Normalization();
+
+    Console.WriteLine();
+    Console.WriteLine("=== 2. Сканер VMF ===");
+    await VmfAsync();
+
+    Console.WriteLine();
+    Console.WriteLine("=== 3. Сканер BSP ===");
+    await BspAsync();
+
+    Console.WriteLine();
+    Console.WriteLine("=== 4. Чтение VPK ===");
+    Vpk();
+
+    Console.WriteLine();
+    Console.WriteLine("=== 5. Резолвер игры и зависимости материалов ===");
+    await ResolverAsync();
+
+    Console.WriteLine();
+    Console.WriteLine("=== 6. Фильтры ===");
+    Filters();
+
+    Console.WriteLine();
+    Console.WriteLine("=== 7. Упаковка ===");
+    await PackingAsync();
+}
+catch (Exception ex)
+{
+    Console.WriteLine("ИСКЛЮЧЕНИЕ: " + ex);
+    failures++;
+}
+finally
+{
+    try
+    {
+        Directory.Delete(root, recursive: true);
+    }
+    catch (IOException)
+    {
+        // Временный каталог останется — не повод падать.
+    }
+}
+
+Console.WriteLine();
+Console.WriteLine(failures == 0 ? "ВСЕ ПРОВЕРКИ ПРОЙДЕНЫ" : $"ПРОВАЛЕНО ПРОВЕРОК: {failures}");
+return failures == 0 ? 0 : 1;
+
+//  ============================  Проверки  ============================
+
+void Normalization()
+{
+    Equal("materials/brick/wall.vmt", AssetReference.NormalizePath("BRICK/WALL", AssetType.Material), "материал без каталога и расширения");
+    Equal("materials/brick/wall.vmt", AssetReference.NormalizePath(@"Materials\Brick\Wall.VMT", AssetType.Material), "обратные слэши и верхний регистр");
+    Equal("materials/decals/blood.vmt", AssetReference.NormalizePath("decals/blood", AssetType.Material), "декаль получает .vmt");
+    Equal("models/props_c17/canister01a.mdl", AssetReference.NormalizePath("models/props_c17/canister01a.mdl", AssetType.Model), "готовый путь модели не меняется");
+    Equal("sound/mymap/loop.wav", AssetReference.NormalizePath("sound/mymap/loop.wav", AssetType.Sound), "звук с префиксом sound/");
+    Equal("sound/mymap/loop.wav", AssetReference.NormalizePath("mymap/loop.wav", AssetType.Sound), "звук без префикса получает sound/");
+    Equal("particles/fire.pcf", AssetReference.NormalizePath("fire.pcf", AssetType.Particle), "частицы получают каталог particles/");
+    Equal("sprites/glow.spr", AssetReference.NormalizePath("glow.spr", AssetType.Sprite), "спрайт получает каталог sprites/");
+    Equal("materials/a/b.vmt", AssetReference.NormalizePath("../materials/a/b", AssetType.Material, "x"), "../ внутри пути раскрывается");
+    Equal(string.Empty, AssetReference.NormalizePath("   ", AssetType.Material), "пустая строка");
+
+    var sky = AssetReference.FromSkyName("sky_custom", AssetOrigin.Vmf, "test").Select(r => r.LogicalPath).ToList();
+    Equal(7, sky.Count, "skyname даёт 7 материалов");
+    Check(sky.Contains("materials/skybox/sky_customrt.vmt"), "грань rt неба");
+    Check(sky.Contains("materials/skybox/sky_custom.vmt"), "материал 2D-неба");
+}
+
+async Task VmfAsync()
+{
+    var path = Path.Combine(root, "gm_smoke.vmf");
+    await File.WriteAllTextAsync(path, Fixtures.Vmf, Encoding.UTF8);
+
+    var scanner = new VmfScanner();
+    Check(scanner.CanScan(path), "VmfScanner принимает .vmf");
+
+    var recording = new RecordingProgress();
+    var result = await scanner.ScanAsync(path, recording);
+
+    var paths = result.References.Select(r => r.LogicalPath).ToHashSet(StringComparer.Ordinal);
+
+    Check(paths.Contains("materials/mymap/wall_brick.vmt"), "материал грани браша");
+    Check(paths.Contains("materials/mymap/floor_tile.vmt"), "второй материал грани");
+    Check(paths.Contains("models/mymap/custom_crate.mdl"), "модель из скрытой сущности (hidden)");
+    Check(paths.Contains("models/props_c17/canister01a.mdl"), "модель prop_static");
+    Check(paths.Contains("sound/mymap/loop_hum.wav"), "звук ambient_generic");
+    Check(paths.Contains("particles/my_custom_fire.pcf"), "частицы info_particle_system");
+    Check(paths.Contains("sprites/mymap/glow.spr"), "спрайт env_sprite");
+    Check(paths.Contains("materials/decals/mymap/blood.vmt"), "материал info_overlay");
+    Check(paths.Contains("materials/skybox/sky_customrt.vmt"), "небо из skyname");
+
+    Equal(7, result.EntityCount, "сущностей разобрано");
+    Equal(2, result.BrushFaceCount, "граней с материалом");
+
+    var sprite = result.References.First(r => r.LogicalPath.EndsWith(".spr", StringComparison.Ordinal));
+    Equal(AssetType.Sprite, sprite.Type, "спрайт распознан как Sprite");
+
+    var particle = result.References.First(r => r.LogicalPath.EndsWith(".pcf", StringComparison.Ordinal));
+    Equal(AssetType.Particle, particle.Type, "частицы распознаны как Particle");
+
+    Check(result.Warnings.Count == 0, "разбор VMF без замечаний: " + string.Join(" | ", result.Warnings));
+
+    var collected = AssetCollector.Collect(result);
+    Equal(collected.Count, collected.Select(a => a.LogicalPath).Distinct(StringComparer.Ordinal).Count(), "AssetCollector без дубликатов");
+
+    var wall = collected.Single(a => a.LogicalPath == "materials/mymap/wall_brick.vmt");
+    Check(wall.Type == AssetType.Material && wall.Origin == AssetOrigin.Vmf, "тип и источник собранного ассета");
+    Check(wall.ReferencedBy.Count > 0, "записано, кто ссылается на ассет");
+
+    Check(recording.Reports.Count > 0, $"прогресс сообщался ({recording.Reports.Count} отчётов)");
+    Check(recording.Reports.Any(r => r.Stage == "Готово"), "последний этап — «Готово»");
+    Check(recording.Reports.Any(r => r.Detail == "prop_static"), "в прогрессе видны имена классов");
+}
+
+async Task BspAsync()
+{
+    var path = Path.Combine(root, "gm_smoke.bsp");
+    Fixtures.BuildBsp(path);
+
+    var scanner = new BspScanner();
+    Check(scanner.CanScan(path), "BspScanner принимает .bsp");
+
+    var result = await scanner.ScanAsync(path);
+    var paths = result.References.Select(r => r.LogicalPath).ToHashSet(StringComparer.Ordinal);
+
+    Check(paths.Contains("materials/mymap/wall_brick.vmt"), "материал из TEXDATA");
+    Check(paths.Contains("materials/tools/toolsnodraw.vmt"), "второй материал из TEXDATA");
+    Check(paths.Contains("models/mymap/statue.mdl"), "модель из ENTITIES");
+    Check(paths.Contains("sound/mymap/ambience/rumble.wav"), "звук из ENTITIES без префикса sound/");
+    Check(paths.Contains("materials/skybox/sky_testrt.vmt"), "небо из worldspawn");
+
+    Equal(3, result.EntityCount, "сущностей в BSP (worldspawn + 2)");
+    Equal(2, result.BrushFaceCount, "материалов граней");
+
+    Check(result.EmbeddedFiles.Contains("materials/already/packed.vmt"),
+        "файл из LUMP_PAKFILE найден: " + string.Join(", ", result.EmbeddedFiles));
+
+    Check(result.Warnings.Count == 0, "разбор BSP без замечаний: " + string.Join(" | ", result.Warnings));
+
+    // Повреждённый файл должен давать понятную ошибку, а не падение где-то в недрах парсера.
+    var broken = Path.Combine(root, "broken.bsp");
+    await File.WriteAllBytesAsync(broken, new byte[2048]);
+    var thrown = false;
+    try
+    {
+        await scanner.ScanAsync(broken);
+    }
+    catch (InvalidDataException)
+    {
+        thrown = true;
+    }
+
+    Check(thrown, "не-BSP файл отвергается с InvalidDataException");
+}
+
+void Vpk()
+{
+    // Вариант 1: данные в отдельном томе pak01_000.vpk — так упаковывает vpk.exe большие архивы.
+    var split = Path.Combine(root, "vpk-split");
+    Directory.CreateDirectory(split);
+    Fixtures.BuildVpk(Path.Combine(split, "pak01_dir.vpk"), singleFile: false,
+    [
+        ("materials/mymap/alpha.vmt", Encoding.UTF8.GetBytes("VertexLitGeneric {}"), false),
+        ("models/mymap/bravo.mdl", Encoding.UTF8.GetBytes("MDL-DATA"), false),
+        ("sound/mymap/charlie.wav", Encoding.UTF8.GetBytes("RIFF"), true), // preload целиком
+    ]);
+
+    using (var archive = VpkArchive.Open(Path.Combine(split, "pak01_dir.vpk")))
+    {
+        Equal(3, archive.Entries.Count, "файлов в VPK");
+        Equal(1, archive.Version, "версия VPK");
+
+        Check(archive.Contains("materials/mymap/alpha.vmt"), "поиск без учёта регистра");
+        Equal("VertexLitGeneric {}", Encoding.UTF8.GetString(archive.ReadAllBytes("materials/mymap/alpha.vmt")), "данные из тома");
+        Equal("RIFF", Encoding.UTF8.GetString(archive.ReadAllBytes("sound/mymap/charlie.wav")), "данные из preload");
+        Check(!archive.Contains("materials/nope.vmt"), "отсутствующий файл не находится");
+    }
+
+    // Вариант 2: всё в одном *_dir.vpk — так выглядят маленькие аддонские архивы.
+    var single = Path.Combine(root, "vpk-single");
+    Directory.CreateDirectory(single);
+    Fixtures.BuildVpk(Path.Combine(single, "addon_dir.vpk"), singleFile: true,
+    [
+        ("materials/mymap/delta.vmt", Encoding.UTF8.GetBytes("UnlitGeneric {}"), false),
+    ]);
+
+    using (var archive = VpkArchive.Open(Path.Combine(single, "addon_dir.vpk")))
+    {
+        Equal("UnlitGeneric {}", Encoding.UTF8.GetString(archive.ReadAllBytes("materials/mymap/delta.vmt")),
+            "данные из секции после дерева в одном файле");
+    }
+
+    // Тома не должно быть — сообщение должно быть понятным.
+    var brokenDir = Path.Combine(root, "vpk-broken");
+    Directory.CreateDirectory(brokenDir);
+    Fixtures.BuildVpk(Path.Combine(brokenDir, "pak01_dir.vpk"), singleFile: false,
+        [("materials/x/y.vmt", Encoding.UTF8.GetBytes("data"), false)]);
+    File.Delete(Path.Combine(brokenDir, "pak01_000.vpk"));
+
+    using (var archive = VpkArchive.Open(Path.Combine(brokenDir, "pak01_dir.vpk")))
+    {
+        var lost = false;
+        try
+        {
+            archive.ReadAllBytes("materials/x/y.vmt");
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+            lost = true;
+        }
+
+        Check(lost, "отсутствующий том даёт понятную ошибку чтения");
+    }
+}
+
+async Task ResolverAsync()
+{
+    var game = Path.Combine(root, "game");
+    var garrysmod = Path.Combine(game, "garrysmod");
+    var addon = Path.Combine(garrysmod, "addons", "my_map");
+
+    Fixtures.BuildGameTree(garrysmod, addon);
+
+    using var resolver = new GamePathResolver(
+    [
+        new GameSearchPath(addon, "addon: my_map", IsStock: false),
+        new GameSearchPath(garrysmod, "garrysmod", IsStock: true),
+    ]);
+
+    // 1. Стандартный контент лежит в VPK базовой игры.
+    var stock = resolver.Resolve("materials/tools/toolsnodraw.vmt");
+    Check(stock is not null, "материал найден в VPK базовой игры");
+    Check(stock!.IsStock, "контент из VPK стандартного корня помечен как стандартный");
+    Check(stock.Container.Contains("pak01_dir.vpk"), $"контейнер: {stock.Container}");
+
+    // 2. Пользовательский материал — россыпью в аддоне.
+    var custom = resolver.Resolve("materials/mymap/wall.vmt");
+    Check(custom is not null && !custom.IsStock, "материал аддона помечен как кастомный");
+    Equal("materials/mymap/wall.vmt", custom!.LogicalPath, "путь найденного файла");
+
+    // 3. Текстура, на которую ссылается материал, тоже находится.
+    Check(resolver.Resolve("materials/mymap/wall_color.vtf") is not null, "текстура материала найдена");
+    Check(resolver.Resolve("materials/mymap/absent.vmt") is null, "отсутствующий ассет не найден");
+
+    // 4. Материал с Patch → include.
+    var patched = resolver.Resolve("materials/mymap/patched.vmt");
+    Check(patched is not null, "материал с Patch найден");
+
+    // 5. Полный проход: статусы + автоматические зависимости.
+    var assets = new List<AssetItem>
+    {
+        new() { LogicalPath = "materials/mymap/wall.vmt", Type = AssetType.Material },
+        new() { LogicalPath = "materials/mymap/patched.vmt", Type = AssetType.Material },
+        new() { LogicalPath = "materials/tools/toolsnodraw.vmt", Type = AssetType.Material },
+        new() { LogicalPath = "materials/mymap/absent.vmt", Type = AssetType.Material },
+        new() { LogicalPath = "models/mymap/statue.mdl", Type = AssetType.Model },
+    };
+
+    var service = new AssetResolutionService(resolver);
+    var summary = await service.ResolveAsync(assets);
+
+    Equal(AssetStatus.Resolved, assets[0].Status, "кастомный материал помечен «Найден»");
+    Equal(AssetStatus.Stock, assets[2].Status, "стандартный материал помечен «Стандартный»");
+    Equal(AssetStatus.Missing, assets[3].Status, "отсутствующий материал помечен «Не найден»");
+    Equal(AssetStatus.Resolved, assets[4].Status, "модель найдена");
+
+    // wall.vmt + wall_color.vtf + patched.vmt + base.vmt + base_color.vtf + statue.mdl
+    Equal(6, summary.Resolved, "найдено кастомных (включая зависимости)");
+    Equal(1, summary.Stock, "найдено стандартных");
+    Equal(1, summary.Missing, "не найдено");
+
+    var dependencies = summary.Dependencies.Select(d => d.LogicalPath).ToList();
+    Check(dependencies.Contains("materials/mymap/wall_color.vtf"), "текстура $basetexture добавлена как зависимость");
+    Check(dependencies.Contains("materials/mymap/base.vmt"), "материал из Patch.include добавлен как зависимость");
+
+    // Зависимости тоже получили статус: текстура лежит рядом с материалом.
+    var texture = summary.Dependencies.Single(d => d.LogicalPath == "materials/mymap/wall_color.vtf");
+    Equal(AssetStatus.Resolved, texture.Status, "зависимость-текстура найдена");
+    Equal(AssetType.Texture, texture.Type, "тип зависимости — текстура");
+
+    Check(assets[0].SizeBytes > 0, $"размер файла заполнен: {assets[0].SizeBytes}");
+
+    // 6. Разбор VMT напрямую.
+    var shader = MaterialDependencyScanner.ReadDependencies(
+        """
+        VertexLitGeneric
+        {
+            "$basetexture" "wall_color"
+            "$bumpmap" "materials/shared/normal"
+            "$phong" "1"
+            "$surfaceprop" "brick"
+            "$envmapmask" "env_cubemap"
+        }
+        """,
+        "materials/mymap/simple.vmt");
+
+    var shaderPaths = shader.Select(r => r.LogicalPath).ToList();
+    Check(shaderPaths.Contains("materials/mymap/wall_color.vtf"), "относительная ссылка раскрыта от каталога материала");
+    Check(shaderPaths.Contains("materials/shared/normal.vtf"), "абсолютная ссылка сохранена");
+    Check(!shaderPaths.Any(p => p.Contains("env_cubemap", StringComparison.Ordinal)), "env_cubemap не считается текстурой");
+    Equal(2, shader.Count, "зависимостей у обычного шейдера");
+
+    // Патч: имя корневого блока — Patch, include лежит прямо в нём.
+    var patch = MaterialDependencyScanner.ReadDependencies(
+        """
+        Patch
+        {
+            include "materials/mymap/base.vmt"
+            replace
+            {
+                "$basetexture" "wall_color"
+            }
+        }
+        """,
+        "materials/mymap/patched.vmt");
+
+    var patchPaths = patch.Select(r => r.LogicalPath).ToList();
+    Check(patchPaths.Contains("materials/mymap/base.vmt"), "include из Patch");
+    Check(patchPaths.Contains("materials/mymap/wall_color.vtf"), "текстура из replace внутри Patch");
+    Equal(2, patch.Count, "зависимостей у патча");
+}
+
+void Filters()
+{
+    var stockFilter = new StockContentFilter(excludeStock: true);
+
+    Check(!stockFilter.ShouldInclude(new AssetItem { LogicalPath = "materials/tools/toolsnodraw.vmt", Type = AssetType.Material }),
+        "materials/tools отсеивается как стандартный");
+    Check(!stockFilter.ShouldInclude(new AssetItem { LogicalPath = "materials/dev/dev_measuregeneric01.vmt", Type = AssetType.Material }),
+        "materials/dev отсеивается как стандартный");
+    Check(stockFilter.ShouldInclude(new AssetItem { LogicalPath = "materials/mymap/wall.vmt", Type = AssetType.Material }),
+        "кастомный материал остаётся");
+
+    var disabled = new StockContentFilter(excludeStock: false);
+    Check(disabled.ShouldInclude(new AssetItem { LogicalPath = "materials/tools/toolsnodraw.vmt", Type = AssetType.Material }),
+        "при выключенном фильтре стандартный контент остаётся");
+
+    var alreadyStock = new AssetItem { LogicalPath = "materials/mymap/wall.vmt", Type = AssetType.Material, Status = AssetStatus.Stock };
+    Check(!stockFilter.ShouldInclude(alreadyStock), "ассет со статусом «Стандартный» не попадает в набор");
+
+    var types = AssetTypeFilter.FromFlags(includeMaterials: true, includeModels: false, includeSounds: false);
+    Check(types.ShouldInclude(new AssetItem { LogicalPath = "materials/a.vmt", Type = AssetType.Material }), "материалы включены");
+    Check(types.ShouldInclude(new AssetItem { LogicalPath = "materials/a.vtf", Type = AssetType.Texture }), "текстуры идут с материалами");
+    Check(!types.ShouldInclude(new AssetItem { LogicalPath = "models/a.mdl", Type = AssetType.Model }), "модели выключены");
+    Check(!types.ShouldInclude(new AssetItem { LogicalPath = "sound/a.wav", Type = AssetType.Sound }), "звуки выключены");
+
+    var sounds = AssetTypeFilter.FromFlags(includeMaterials: false, includeModels: false, includeSounds: true);
+    Check(sounds.ShouldInclude(new AssetItem { LogicalPath = "sound/a.wav", Type = AssetType.Sound }), "звуки включены отдельно");
+    Check(!sounds.ShouldInclude(new AssetItem { LogicalPath = "materials/a.vmt", Type = AssetType.Material }), "материалы выключены отдельно");
+}
+
+async Task PackingAsync()
+{
+    var sourceDirectory = Path.Combine(root, "pack-src");
+    Directory.CreateDirectory(Path.Combine(sourceDirectory, "materials", "mymap"));
+    Directory.CreateDirectory(Path.Combine(sourceDirectory, "models", "mymap"));
+
+    var vmtPath = Path.Combine(sourceDirectory, "materials", "mymap", "wall.vmt");
+    var vtfPath = Path.Combine(sourceDirectory, "materials", "mymap", "wall_color.vtf");
+    var mdlPath = Path.Combine(sourceDirectory, "models", "mymap", "statue.mdl");
+
+    await File.WriteAllTextAsync(vmtPath, "VertexLitGeneric { \"$basetexture\" \"wall_color\" }");
+    await File.WriteAllTextAsync(vtfPath, "VTF-DATA-0123456789");
+    await File.WriteAllTextAsync(mdlPath, "MDL-DATA");
+
+    // 1. Папка аддона.
+    var outputFolder = Path.Combine(root, "addon-out");
+    var addonAssets = new List<AssetItem>
+    {
+        new() { LogicalPath = "materials/mymap/wall.vmt", Type = AssetType.Material },
+        new() { LogicalPath = "materials/mymap/wall_color.vtf", Type = AssetType.Texture },
+    };
+    var addonSources = new List<PackSource>
+    {
+        new(addonAssets[0], () => File.OpenRead(vmtPath)),
+        new(addonAssets[1], () => File.OpenRead(vtfPath)),
+    };
+
+    var addonResult = await new AddonFolderPacker().PackAsync(outputFolder, addonSources);
+
+    Check(File.Exists(Path.Combine(outputFolder, "materials", "mymap", "wall.vmt")), "материал записан в папку аддона");
+    Check(File.Exists(Path.Combine(outputFolder, "materials", "mymap", "wall_color.vtf")), "текстура записана рядом");
+    Check(File.Exists(Path.Combine(outputFolder, "addon.json")), "addon.json создан");
+    Equal(2, addonResult.WrittenCount, "записано файлов");
+    Equal(AssetStatus.Packed, addonAssets[0].Status, "статус ассета после записи");
+
+    var manifest = await File.ReadAllTextAsync(Path.Combine(outputFolder, "addon.json"));
+    Check(manifest.Contains("\"title\"", StringComparison.Ordinal) && manifest.Contains("\"type\"", StringComparison.Ordinal),
+        "addon.json содержит поля title и type");
+
+    Equal("VTF-DATA-0123456789", await File.ReadAllTextAsync(Path.Combine(outputFolder, "materials", "mymap", "wall_color.vtf")),
+        "содержимое файла не испорчено");
+
+    // Повторная упаковка не перезаписывает без разрешения.
+    addonAssets[0].Status = AssetStatus.Resolved;
+    var againResult = await new AddonFolderPacker().PackAsync(outputFolder, addonSources);
+    Equal(2, againResult.SkippedCount, "повторная упаковка пропускает уже записанные файлы");
+    Equal(AssetStatus.AlreadyPacked, addonAssets[0].Status, "статус «Уже в сборке»");
+
+    var overwriteResult = await new AddonFolderPacker(overwriteExisting: true).PackAsync(outputFolder, addonSources);
+    Equal(2, overwriteResult.WrittenCount, "с overwriteExisting файлы перезаписываются");
+
+    // 2. Встраивание в .bsp (в карте уже есть пакфайл).
+    var bspIn = Path.Combine(root, "pack-in.bsp");
+    Fixtures.BuildBsp(bspIn);
+    var bspOut = Path.Combine(root, "pack-out.bsp");
+
+    var modelAsset = new AssetItem { LogicalPath = "models/mymap/statue.mdl", Type = AssetType.Model };
+    var modelSources = new List<PackSource> { new(modelAsset, () => File.OpenRead(mdlPath)) };
+
+    var bspResult = await BspPakPacker.PackAsync(bspIn, bspOut, modelSources);
+    Equal(1, bspResult.WrittenCount, "модель встроена в карту");
+    Equal(AssetStatus.Packed, modelAsset.Status, "статус модели после встраивания");
+
+    var packedScan = await new BspScanner().ScanAsync(bspOut);
+    Check(packedScan.EmbeddedFiles.Contains("models/mymap/statue.mdl"), "новая модель видна в LUMP_PAKFILE");
+    Check(packedScan.EmbeddedFiles.Contains("materials/already/packed.vmt"), "старый файл карты сохранён");
+    Equal(3, packedScan.EntityCount, "ENTITIES читаются после сдвига lump'ов");
+    Check(packedScan.References.Any(r => r.LogicalPath == "materials/mymap/wall_brick.vmt"),
+        "TEXDATA читается после сдвига lump'ов");
+
+    // Записи должны быть без сжатия — иначе Source их не увидит.
+    using (var packed = BspFile.Open(bspOut))
+    using (var lump = packed.OpenLump(BspLumpType.PakFile))
+    using (var zip = new ZipArchive(lump, ZipArchiveMode.Read))
+    {
+        Equal(2, zip.Entries.Count, "файлов в пакфайле");
+        Check(zip.Entries.All(e => e.CompressedLength == e.Length), "все записи сохранены без сжатия");
+    }
+
+    // 3. Встраивание в карту без пакфайла (проверка ветки «пакфайла не было»).
+    var bareIn = Path.Combine(root, "pack-bare.bsp");
+    Fixtures.BuildBsp(bareIn, withPak: false);
+    var bareOut = Path.Combine(root, "pack-bare-out.bsp");
+
+    var bareResult = await BspPakPacker.PackAsync(bareIn, bareOut, modelSources);
+    Equal(1, bareResult.WrittenCount, "модель встроена в карту без пакфайла");
+
+    var bareScan = await new BspScanner().ScanAsync(bareOut);
+    Check(bareScan.EmbeddedFiles.Contains("models/mymap/statue.mdl"), "файл появился в пакфайле");
+    Equal(3, bareScan.EntityCount, "ENTITIES в карте без пакфайла не сдвинулись");
+    Check(bareScan.References.Any(r => r.LogicalPath == "materials/tools/toolsnodraw.vmt"),
+        "TEXDATA в карте без пакфайла читается");
+
+    // Файл без пакфайла должен вырасти ровно на архив.
+    var expectedGrowth = new FileInfo(bareOut).Length - new FileInfo(bareIn).Length;
+    Check(expectedGrowth > 0 && expectedGrowth < 4096, $"карта выросла на {expectedGrowth} байт (ожидался небольшой архив)");
+
+    // 4. Повторная упаковка того же ассета — без дубликата.
+    modelAsset.Status = AssetStatus.Resolved;
+    var secondPass = await BspPakPacker.PackAsync(bspOut, Path.Combine(root, "pack-out2.bsp"), modelSources);
+    Equal(1, secondPass.SkippedCount, "повторное встраивание пропускает уже упакованный файл");
+    Equal(AssetStatus.AlreadyPacked, modelAsset.Status, "статус «Уже в сборке» после повтора");
+
+    // 5. Сквозная цепочка: ассет лежит в VPK → резолвер → архив внутри карты.
+    var vpkDirectory = Path.Combine(root, "pack-vpk");
+    Directory.CreateDirectory(vpkDirectory);
+    var vpkMaterial = "VertexLitGeneric { \"$basetexture\" \"custom\" }"u8.ToArray();
+    Fixtures.BuildVpk(Path.Combine(vpkDirectory, "addon_dir.vpk"), singleFile: true,
+        [("materials/mymap/from_vpk.vmt", vpkMaterial, false)]);
+
+    using (var resolver = new GamePathResolver([new GameSearchPath(vpkDirectory, "addon", IsStock: false)]))
+    {
+        var resolved = resolver.Resolve("materials/mymap/from_vpk.vmt");
+        Check(resolved is not null && !resolved.IsStock, "материал найден в VPK аддона");
+
+        var vpkAsset = new AssetItem { LogicalPath = "materials/mymap/from_vpk.vmt", Type = AssetType.Material };
+        var bspFromVpk = Path.Combine(root, "pack-from-vpk.bsp");
+
+        await BspPakPacker.PackAsync(
+            bspIn,
+            bspFromVpk,
+            [new PackSource(vpkAsset, resolved!.OpenRead)]);
+
+        using (var packed = BspFile.Open(bspFromVpk))
+        using (var lump = packed.OpenLump(BspLumpType.PakFile))
+        using (var zip = new ZipArchive(lump, ZipArchiveMode.Read))
+        {
+            var entry = zip.GetEntry("materials/mymap/from_vpk.vmt");
+            Check(entry is not null, "файл из VPK попал в пакфайл карты");
+
+            using var stream = entry!.Open();
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            var text = reader.ReadToEnd();
+
+            Equal(Encoding.UTF8.GetString(vpkMaterial), text, "содержимое из VPK перенесено без искажений");
+            Check(entry.CompressedLength == entry.Length, "файл из VPK записан без сжатия");
+        }
+    }
+}
+
+//  ============================  Утилиты  ============================
+
+void Check(bool condition, string what)
+{
+    if (condition)
+    {
+        Console.WriteLine($"   OK: {what}");
+    }
+    else
+    {
+        Console.WriteLine($"   ПРОВАЛ: {what}");
+        failures++;
+    }
+}
+
+void Equal(object? expected, object? actual, string what)
+    => Check(Equals(expected, actual), Equals(expected, actual) ? what : $"{what} (ожидалось «{expected}», получено «{actual}»)");
+
+/// <summary>Поднимается от каталога сборки к корню решения (там лежит .slnx).</summary>
+static string FindRepositoryRoot()
+{
+    var directory = new DirectoryInfo(AppContext.BaseDirectory);
+
+    while (directory is not null)
+    {
+        if (File.Exists(Path.Combine(directory.FullName, "GModAssetPacker.slnx")))
+        {
+            return directory.FullName;
+        }
+
+        directory = directory.Parent;
+    }
+
+    return Environment.CurrentDirectory;
+}
+
+/// <summary>Записывает отчёты прогресса синхронно, чтобы их можно было проверить сразу.</summary>
+internal sealed class RecordingProgress : IProgress<ScanProgress>
+{
+    public List<ScanProgress> Reports { get; } = [];
+
+    public void Report(ScanProgress value)
+    {
+        lock (Reports)
+        {
+            Reports.Add(value);
+        }
+    }
+}
+
+/// <summary>Фикстуры: VMF как текст и BSP, собранный по формату Source.</summary>
+internal static class Fixtures
+{
+    public const string Vmf = """
+        versioninfo
+        {
+        	"editorversion" "400"
+        	"editorbuild" "8111"
+        	"mapversion" "1"
+        	"formatversion" "100"
+        	"prefab" "0"
+        }
+        visgroups
+        {
+        }
+        world
+        {
+        	"id" "1"
+        	"mapversion" "1"
+        	"classname" "worldspawn"
+        	"skyname" "sky_custom"
+        	solid
+        	{
+        		"id" "2"
+        		side
+        		{
+        			"id" "3"
+        			"plane" "(0 0 0) (0 0 1) (0 1 0)"
+        			"material" "MYMAP/WALL_BRICK"
+        			"uaxis" "[1 0 0 0] 0.25"
+        			"vaxis" "[0 -1 0 0] 0.25"
+        			"rotation" "0"
+        			"lightmapscale" "16"
+        			"smoothing_groups" "0"
+        		}
+        		side
+        		{
+        			"id" "4"
+        			"material" "MYMAP/FLOOR_TILE"
+        		}
+        	}
+        	hidden
+        	{
+        		entity
+        		{
+        			"id" "5"
+        			"classname" "prop_static"
+        			"model" "models/mymap/custom_crate.mdl"
+        			"origin" "0 0 0"
+        		}
+        	}
+        }
+        entity
+        {
+        	"id" "6"
+        	"classname" "prop_static"
+        	"model" "models/props_c17/canister01a.mdl"
+        	"origin" "64 0 0"
+        	"editor"
+        	{
+        		"color" "220 30 220"
+        		"visgroupid" "1"
+        	}
+        }
+        entity
+        {
+        	"id" "7"
+        	"classname" "ambient_generic"
+        	"message" "sound/mymap/loop_hum.wav"
+        	"origin" "10 10 10"
+        }
+        entity
+        {
+        	"id" "8"
+        	"classname" "info_particle_system"
+        	"effect_name" "my_custom_fire.pcf"
+        	"origin" "1 2 3"
+        }
+        entity
+        {
+        	"id" "9"
+        	"classname" "env_sprite"
+        	"model" "sprites/mymap/glow.spr"
+        	"origin" "0 0 0"
+        }
+        entity
+        {
+        	"id" "10"
+        	"classname" "info_overlay"
+        	"material" "decals/mymap/blood"
+        	"origin" "0 0 0"
+        }
+        """;
+
+    /// <summary>
+    /// Собирает минимальный, но настоящий по структуре .bsp: заголовок с 64 записями оглавления,
+    /// ENTITIES, TEXDATA со строковой таблицей и LUMP_PAKFILE с одним файлом без сжатия.
+    /// </summary>
+    public static void BuildBsp(string path, bool withPak = true)
+    {
+        const int headerSize = 8 + (64 * 16);
+
+        var entities = new StringBuilder()
+            .Append("{\n\"classname\" \"worldspawn\"\n\"skyname\" \"sky_test\"\n}\n")
+            .Append("{\n\"classname\" \"prop_static\"\n\"model\" \"models/mymap/statue.mdl\"\n}\n")
+            .Append("{\n\"classname\" \"ambient_generic\"\n\"message\" \"mymap/ambience/rumble.wav\"\n}\n")
+            .Append('\0')
+            .ToString();
+
+        var texNames = new[] { "MYMAP/WALL_BRICK", "TOOLS/TOOLSNODRAW" };
+        var stringData = new MemoryStream();
+        var stringTable = new MemoryStream();
+
+        foreach (var name in texNames)
+        {
+            stringTable.Write(BitConverter.GetBytes((int)stringData.Length));
+            stringData.Write(Encoding.UTF8.GetBytes(name));
+            stringData.WriteByte(0);
+        }
+
+        // texdata_t: 32 байта, индекс имени лежит по смещению 12.
+        var texData = new MemoryStream();
+        for (var i = 0; i < texNames.Length; i++)
+        {
+            texData.Write(new byte[12]);                 // reflectivity (3 float)
+            texData.Write(BitConverter.GetBytes(i));     // nameStringTableID
+            texData.Write(new byte[16]);                 // width, height, view_width, view_height
+        }
+
+        var pakBytes = BuildPakFile(("materials/already/packed.vmt", "// already inside the bsp"u8.ToArray()));
+
+        var lumps = new List<(int Index, byte[] Data)>
+        {
+            (0, Encoding.UTF8.GetBytes(entities)),       // ENTITIES
+            (5, texData.ToArray()),                      // TEXDATA
+            (43, stringData.ToArray()),                  // TEXDATA_STRING_DATA
+            (44, stringTable.ToArray()),                 // TEXDATA_STRING_TABLE
+        };
+
+        if (withPak)
+        {
+            lumps.Insert(1, (1, pakBytes));
+        }
+
+        using var file = File.Create(path);
+        using var writer = new BinaryWriter(file);
+
+        writer.Write(Encoding.ASCII.GetBytes("VBSP"));
+        writer.Write(20);
+
+        var offset = headerSize;
+        var entries = new (int Offset, int Length)[64];
+
+        foreach (var (index, data) in lumps)
+        {
+            entries[index] = (offset, data.Length);
+            offset += data.Length;
+        }
+
+        foreach (var (lumpOffset, length) in entries)
+        {
+            writer.Write(lumpOffset);
+            writer.Write(length);
+            writer.Write(0); // версия lump'а
+            writer.Write(0); // FourCC
+        }
+
+        foreach (var (_, data) in lumps)
+        {
+            writer.Write(data);
+        }
+
+        writer.Flush();
+    }
+
+    private static byte[] BuildPakFile(params (string Name, byte[] Data)[] entries)
+    {
+        using var memory = new MemoryStream();
+
+        using (var archive = new ZipArchive(memory, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var (name, data) in entries)
+            {
+                // ВАЖНО: без сжатия — Source не читает сжатые паки внутри .bsp.
+                var entry = archive.CreateEntry(name, CompressionLevel.NoCompression);
+                using var stream = entry.Open();
+                stream.Write(data);
+            }
+        }
+
+        return memory.ToArray();
+    }
+
+    /// <summary>
+    /// Собирает VPK по формату Source: заголовок, дерево, данные.
+    /// <paramref name="singleFile"/> = <see langword="true"/> кладёт данные сразу за деревом
+    /// (маленькие аддонские архивы), иначе — в отдельный том <c>pak01_000.vpk</c>.
+    /// </summary>
+    public static void BuildVpk(string dirPath, bool singleFile, params (string Path, byte[] Data, bool Preload)[] files)
+    {
+        var tree = new MemoryStream();
+        var data = new MemoryStream();
+
+        foreach (var (path, bytes, preload) in files)
+        {
+            var slash = path.LastIndexOf('/');
+            var directory = slash < 0 ? " " : path[..slash];
+            var fileName = slash < 0 ? path : path[(slash + 1)..];
+            var extension = System.IO.Path.GetExtension(fileName).TrimStart('.');
+            var baseName = System.IO.Path.GetFileNameWithoutExtension(fileName);
+
+            var preloadBytes = preload ? bytes : [];
+            var archiveIndex = preload ? 0x7FFF : 0;
+            var offset = preload ? 0u : (uint)data.Length;
+            var length = preload ? 0u : (uint)bytes.Length;
+
+            WriteUInt32(tree, 0);                              // crc
+            WriteUInt16(tree, (ushort)preloadBytes.Length);
+            WriteUInt16(tree, (ushort)archiveIndex);
+            WriteUInt32(tree, offset);
+            WriteUInt32(tree, length);
+            WriteUInt16(tree, (ushort)extension.Length);       // terminator = длина расширения
+            WriteString(tree, extension);
+            WriteString(tree, directory);
+            WriteString(tree, baseName);
+
+            if (preloadBytes.Length > 0)
+            {
+                tree.Write(preloadBytes);
+            }
+            else
+            {
+                data.Write(bytes);
+            }
+        }
+
+        // Конец дерева: запись с терминатором 0x7FFF.
+        WriteUInt32(tree, 0);
+        WriteUInt16(tree, 0);
+        WriteUInt16(tree, 0xFFFF);
+        WriteUInt32(tree, 0);
+        WriteUInt32(tree, 0);
+        WriteUInt16(tree, 0x7FFF);
+
+        using var file = File.Create(dirPath);
+        using var writer = new BinaryWriter(file);
+
+        writer.Write(0x55AA1234u);          // сигнатура
+        writer.Write(1u);                   // версия
+        writer.Write((uint)tree.Length);    // размер дерева
+        writer.Write(tree.ToArray());
+
+        if (singleFile)
+        {
+            writer.Write(data.ToArray());
+        }
+        else
+        {
+            File.WriteAllBytes(GetVpkPartPath(dirPath), data.ToArray());
+        }
+    }
+
+    /// <summary>Создаёт дерево игры: базовый контент в VPK, кастомный — россыпью в аддоне.</summary>
+    public static void BuildGameTree(string garrysmod, string addon)
+    {
+        Directory.CreateDirectory(garrysmod);
+        Directory.CreateDirectory(addon);
+
+        // Стандартный контент Garry's Mod — в VPK.
+        BuildVpk(
+            Path.Combine(garrysmod, "pak01_dir.vpk"),
+            singleFile: false,
+            ("materials/tools/toolsnodraw.vmt", "LightmappedGeneric { \"$basetexture\" \"tools/toolsnodraw\" }"u8.ToArray(), false));
+
+        Write("materials/mymap/wall.vmt", "VertexLitGeneric { \"$basetexture\" \"wall_color\" }");
+        Write("materials/mymap/wall_color.vtf", "VTF-DATA");
+        Write("materials/mymap/patched.vmt", "Patch { include \"materials/mymap/base.vmt\" }");
+        Write("materials/mymap/base.vmt", "VertexLitGeneric { \"$basetexture\" \"base_color\" }");
+        Write("materials/mymap/base_color.vtf", "VTF-BASE");
+        Write("models/mymap/statue.mdl", "MDL");
+
+        void Write(string relativePath, string content)
+        {
+            var full = Path.Combine(addon, relativePath.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            File.WriteAllText(full, content);
+        }
+    }
+
+    private static void WriteUInt32(Stream stream, uint value) => stream.Write(BitConverter.GetBytes(value));
+
+    private static void WriteUInt16(Stream stream, ushort value) => stream.Write(BitConverter.GetBytes(value));
+
+    private static void WriteString(Stream stream, string value)
+    {
+        stream.Write(Encoding.UTF8.GetBytes(value));
+        stream.WriteByte(0);
+    }
+
+    private static string GetVpkPartPath(string dirPath)
+    {
+        var name = Path.GetFileName(dirPath);
+        var prefix = name.EndsWith("_dir.vpk", StringComparison.OrdinalIgnoreCase)
+            ? name[..^"_dir.vpk".Length]
+            : Path.GetFileNameWithoutExtension(name);
+
+        return Path.Combine(Path.GetDirectoryName(dirPath)!, $"{prefix}_000.vpk");
+    }
+}

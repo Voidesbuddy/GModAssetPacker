@@ -1,0 +1,554 @@
+// Проверка XAML-разметки без показа окна.
+//
+// Что делает:
+//   1. Грузит App.xaml, а через него Theme.xaml и Logo.xaml — проверяет, что все ресурсы на месте.
+//   2. Создаёт MainWindow с настоящей MainViewModel.
+//   3. Переносит содержимое окна в контейнер и прогоняет Measure/Arrange: именно на этом шаге
+//      применяются ControlTemplate из Theme.xaml, поэтому ловятся ошибки, невидимые компилятору.
+//   4. Рендерит дерево в PNG (RenderTargetBitmap работает без окна) — docs/ui-preview.png.
+//   5. Проверяет логику ViewModel и модели AssetItem.
+//
+// Запуск: dotnet build tools/XamlSmoke && tools/XamlSmoke/bin/Debug/net10.0-windows/XamlSmoke.exe
+using System.Globalization;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using GModAssetPacker.Core.Models;
+using GModAssetPacker.UI.ViewModels;
+using GModAssetPacker.UI.Views;
+
+const double Width = 1180;
+const double Height = 720;
+
+var exitCode = 1;
+var repositoryRoot = FindRepositoryRoot();
+var outputDirectory = Path.Combine(repositoryRoot, "docs");
+
+// WPF создаёт файлы-курсоры в %TEMP% (GridViewColumnHeader грузит свой курсор).
+// В ограниченном окружении запись в системный temp запрещена, поэтому перенаправляем её в рабочую папку.
+var tempRoot = Path.Combine(repositoryRoot, ".tmp", "wpf");
+Directory.CreateDirectory(tempRoot);
+Environment.SetEnvironmentVariable("TMP", tempRoot);
+Environment.SetEnvironmentVariable("TEMP", tempRoot);
+
+var thread = new Thread(() =>
+{
+    try
+    {
+        Console.WriteLine("1. Загрузка App.xaml (Theme.xaml + Logo.xaml)");
+        var app = new GModAssetPacker.UI.App();
+        app.InitializeComponent();
+
+        AssertBrush(app, "BackgroundBrush", "#FF1E1E24");
+        AssertBrush(app, "AccentBrush", "#FF1194F0");
+        AssertBrush(app, "ErrorBrush", "#FFFF00DC");
+        AssertResource(app, "Image.AppLogo", typeof(DrawingImage));
+        AssertResource(app, "AccentButtonStyle", typeof(Style));
+        AssertResource(app, "CardBorderStyle", typeof(Style));
+
+        Console.WriteLine("2. Создание MainWindow с MainViewModel");
+        var viewModel = new MainViewModel();
+        var window = new MainWindow { DataContext = viewModel };
+
+        // Неявный стиль с TargetType="Window" не применяется к MainWindow (наследование типа),
+        // поэтому стиль окна задаётся по ключу. Проверяем, что он действительно доехал.
+        Check(window.Style is not null, "к окну применён AppWindowStyle из Theme.xaml");
+
+        var windowBackground = window.Background as SolidColorBrush;
+        Check(windowBackground is not null && windowBackground.Color == Color.FromRgb(0x1E, 0x1E, 0x24),
+            $"фон окна тёмный, а не системный белый: {(windowBackground is null ? "не задан" : windowBackground.Color.ToString(CultureInfo.InvariantCulture))}");
+
+        Console.WriteLine("3. Разворачивание дерева: Measure/Arrange (применяются все ControlTemplate)");
+        var root = (FrameworkElement)window.Content;
+        window.Content = null;
+
+        // Контейнер без собственного фона: если что-то не закрашено, это сразу видно в пикселях.
+        var host = new Border
+        {
+            Child = root,
+            Width = Width,
+            Height = Height,
+        };
+
+        host.Measure(new Size(Width, Height));
+        host.Arrange(new Rect(0, 0, Width, Height));
+        host.UpdateLayout();
+
+        Check(host.DesiredSize.Width > 0 && host.DesiredSize.Height > 0,
+            $"дерево развернулось: {host.DesiredSize.Width:0} x {host.DesiredSize.Height:0}");
+
+        var buttons = FindAll<Button>(host).ToList();
+        var textBoxes = FindAll<TextBox>(host).ToList();
+        var checkBoxes = FindAll<CheckBox>(host).ToList();
+        var radioButtons = FindAll<RadioButton>(host).ToList();
+        var listView = FindAll<ListView>(host).Single();
+        var gridViewHeaders = FindAll<GridViewColumnHeader>(host).ToList();
+
+        Check(buttons.Count >= 9, $"кнопок в дереве: {buttons.Count}");
+        Check(textBoxes.Count == 3, $"полей ввода: {textBoxes.Count} (источник, игра, результат)");
+        Check(checkBoxes.Count == 5, $"флажков: {checkBoxes.Count}");
+        Check(radioButtons.Count == 2, $"переключателей: {radioButtons.Count}");
+        Check(listView.View is GridView, "список построен на GridView");
+        Check(gridViewHeaders.Count >= 5, $"колонок в шапке таблицы: {gridViewHeaders.Count}");
+
+        // Главное: шаблон кнопки действительно применён из Theme.xaml, а не остался системным.
+        var accentButton = buttons.First(b => b.Style == (Style)app.Resources["AccentButtonStyle"]);
+        var accentTemplate = accentButton.Template;
+        Check(accentTemplate is not null, "у акцентной кнопки применён ControlTemplate");
+        var templateBorder = accentTemplate!.FindName("Root", accentButton) as Border;
+        Check(templateBorder is not null, "в шаблоне кнопки найден элемент 'Root'");
+        Check(templateBorder!.CornerRadius.TopLeft == 6, $"радиус скругления кнопки: {templateBorder.CornerRadius.TopLeft}");
+
+        var input = textBoxes[0];
+        Check(input.Template.FindName("PART_ContentHost", input) is not null,
+            "у поля ввода есть PART_ContentHost (каретка и ввод будут работать)");
+
+        var progress = FindAll<ProgressBar>(host).Single();
+        Check(progress.Template.FindName("PART_Indicator", progress) is not null,
+            "у прогресс-бара есть PART_Indicator");
+
+        var logo = FindAll<Image>(host).Single();
+        Check(logo.Source is DrawingImage, "логотип подставлен из Assets/Logo.xaml");
+
+        Console.WriteLine("4. Рендер превью без показа окна");
+        var bitmap = new RenderTargetBitmap((int)Width, (int)Height, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(host);
+
+        Directory.CreateDirectory(outputDirectory);
+        var previewPath = Path.Combine(outputDirectory, "ui-preview.png");
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using (var stream = File.Create(previewPath))
+        {
+            encoder.Save(stream);
+        }
+
+        Check(new FileInfo(previewPath).Length > 10_000, $"превью записано: {previewPath}");
+
+        Console.WriteLine("4b. Проверка отрисованных пикселей");
+        var pixels = new byte[(int)Width * (int)Height * 4];
+        bitmap.CopyPixels(pixels, (int)Width * 4, 0);
+
+        Check(PixelAt(pixels, 4, 300) == "#1E1E24", $"фон окна вне карточек: {PixelAt(pixels, 4, 300)}");
+        Check(PixelAt(pixels, 2, 2) == "#23232B", $"шапка залита поверхностью: {PixelAt(pixels, 2, 2)}");
+        Check(AverageLuminance(pixels) < 60, $"тема действительно тёмная, средняя яркость: {AverageLuminance(pixels):0.#}");
+
+        // Логотип лежит в левом верхнем углу шапки: 40x40 при отступе 14.
+        var logoRegion = CountColors(pixels, 14, 12, 54, 52);
+        Check(logoRegion.GetValueOrDefault("#1194F0") > 20, $"акцент #1194F0 в логотипе: {logoRegion.GetValueOrDefault("#1194F0")} px");
+        Check(logoRegion.GetValueOrDefault("#FF00DC") > 10, $"акцент #FF00DC в логотипе: {logoRegion.GetValueOrDefault("#FF00DC")} px");
+
+        // Кнопка «Упаковать» — акцентная, значит залита #1194F0.
+        var totalAccent = CountColors(pixels, 0, 0, (int)Width, (int)Height).GetValueOrDefault("#1194F0");
+        Check(totalAccent > logoRegion.GetValueOrDefault("#1194F0"), $"акцентная кнопка залита акцентом: {totalAccent} px всего");
+
+        Console.WriteLine("5. Иконка приложения из вектора Logo.xaml");
+        var iconPath = Path.Combine(repositoryRoot, "GModAssetPacker.UI", "Assets", "app.ico");
+        GenerateIcon((DrawingImage)app.Resources["Image.AppLogo"], iconPath);
+        Check(new FileInfo(iconPath).Length > 1000, $"иконка собрана: {iconPath}");
+
+        Console.WriteLine("5b. Баннер для README");
+        var bannerPath = Path.Combine(repositoryRoot, "docs", "banner.png");
+        GenerateBanner((DrawingImage)app.Resources["Image.AppLogo"], bannerPath);
+        Check(new FileInfo(bannerPath).Length > 10_000, $"баннер собран: {bannerPath}");
+
+        Console.WriteLine("6. Логика ViewModel");
+        Check(viewModel.IsIdle, "IsIdle при старте");
+        Check(viewModel.TotalCount == 0 && !viewModel.HasAssets, "список пуст при старте");
+        Check(viewModel.PackToAddonFolder && !viewModel.EmbedInBsp, "режим по умолчанию — аддон");
+        Check(!viewModel.ScanCommand.CanExecute(null), "ScanCommand заблокирован без источника");
+        Check(!viewModel.PackCommand.CanExecute(null), "PackCommand заблокирован без ассетов");
+        Check(viewModel.BrowseSourceCommand.CanExecute(null), "BrowseSourceCommand доступна");
+
+        viewModel.SourcePath = @"C:\maps\gm_test.vmf";
+        Check(viewModel.ScanCommand.CanExecute(null), "ScanCommand доступна после выбора источника");
+
+        viewModel.Target = PackTarget.EmbeddedBsp;
+        Check(viewModel.EmbedInBsp && !viewModel.PackToAddonFolder, "переключатель режима упаковки");
+        Check(viewModel.TargetDescription.Contains("LUMP_PAKFILE"), "описание режима «в .bsp»");
+
+        viewModel.Assets.Add(new AssetItem
+        {
+            LogicalPath = "materials/models/props_c17/canister01a.vmt",
+            Type = AssetType.Material,
+            Status = AssetStatus.Resolved,
+        });
+        viewModel.Assets.Add(new AssetItem
+        {
+            LogicalPath = "models/props_c17/canister01a.mdl",
+            Type = AssetType.Model,
+            Status = AssetStatus.Missing,
+        });
+
+        Check(viewModel.HasAssets && viewModel.TotalCount == 2, "счётчик «Всего ссылок»");
+        Check(viewModel.ResolvedCount == 1, "счётчик «Найдено»");
+        Check(viewModel.ProblemCount == 1, "счётчик «Проблемы»");
+
+        // Встраивать можно только в скомпилированную карту.
+        Check(!viewModel.PackCommand.CanExecute(null), "PackCommand недоступна для .vmf в режиме «внутрь .bsp»");
+
+        viewModel.SourcePath = @"C:\maps\gm_test.bsp";
+        Check(viewModel.PackCommand.CanExecute(null), "PackCommand доступна для .bsp с найденными ассетами");
+
+        viewModel.Target = PackTarget.AddonFolder;
+        Check(!viewModel.PackCommand.CanExecute(null), "PackCommand недоступна без папки результата");
+
+        viewModel.OutputPath = @"C:\maps\out";
+        Check(viewModel.PackCommand.CanExecute(null), "PackCommand доступна при папке результата");
+        Check(viewModel.ClearAssetsCommand.CanExecute(null), "ClearAssetsCommand доступна");
+
+        viewModel.ClearAssetsCommand.Execute(null);
+        Check(viewModel.TotalCount == 0, "очистка списка");
+
+        Console.WriteLine("7. Модель AssetItem");
+        var asset = new AssetItem
+        {
+            LogicalPath = @"Materials\Models\Props_C17\Canister01A.VMT",
+            Type = AssetType.Material,
+            Origin = AssetOrigin.Vmf,
+        };
+        Check(asset.LogicalPath == "materials/models/props_c17/canister01a.vmt", $"нормализация пути: {asset.LogicalPath}");
+        Check(asset.FileName == "canister01a.vmt", "FileName");
+        Check(asset.Directory == "materials/models/props_c17", "Directory");
+        Check(asset.Extension == "vmt", "Extension");
+        Check(asset.TypeCode == "VMT" && asset.TypeText == "Материал", "имена типа");
+        Check(asset.OriginText == "VMF", "имя источника");
+        Check(asset.Status == AssetStatus.Pending && asset.SizeText == "—", "состояние по умолчанию");
+
+        asset.Status = AssetStatus.Missing;
+        Check(asset.IsProblem && !asset.IsSuccess, "Missing помечается как проблема");
+        Check(asset.StatusText == "Не найден", "StatusText для Missing");
+
+        asset.SizeBytes = 1_572_864;
+        Check(asset.SizeText == "1,5 МБ", $"SizeText с русской локалью: {asset.SizeText}");
+
+        Check(AssetTypeExtensions.FromExtension(".VTF") == AssetType.Texture, "разбор расширения .VTF");
+        Check(AssetTypeExtensions.FromExtension("pcf") == AssetType.Particle, "разбор расширения pcf");
+
+        Console.WriteLine();
+        Console.WriteLine("ВСЕ ПРОВЕРКИ ПРОЙДЕНЫ");
+        Console.WriteLine($"Превью интерфейса: {previewPath}");
+        exitCode = 0;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine();
+        Console.WriteLine("ОШИБКА: " + ex);
+        exitCode = 1;
+    }
+});
+
+thread.SetApartmentState(ApartmentState.STA);
+thread.Start();
+thread.Join();
+
+return exitCode;
+
+static void AssertResource(Application app, string key, Type expected)
+{
+    if (!app.Resources.Contains(key))
+    {
+        throw new InvalidOperationException($"В Application.Resources нет ресурса '{key}'.");
+    }
+
+    var value = app.Resources[key];
+    if (value is null || !expected.IsInstanceOfType(value))
+    {
+        throw new InvalidOperationException($"Ресурс '{key}' имеет тип {value?.GetType().Name ?? "null"}, ожидался {expected.Name}.");
+    }
+}
+
+static void AssertBrush(Application app, string key, string expectedColor)
+{
+    AssertResource(app, key, typeof(SolidColorBrush));
+
+    var brush = (SolidColorBrush)app.Resources[key];
+    var actual = brush.Color.ToString(CultureInfo.InvariantCulture);
+
+    if (!string.Equals(actual, expectedColor, StringComparison.OrdinalIgnoreCase))
+    {
+        throw new InvalidOperationException($"Кисть '{key}' = {actual}, ожидалось {expectedColor}.");
+    }
+
+    Console.WriteLine($"   {key} = {actual}");
+}
+
+static void Check(bool condition, string what)
+{
+    if (!condition)
+    {
+        throw new InvalidOperationException($"Проверка не пройдена: {what}");
+    }
+
+    Console.WriteLine($"   OK: {what}");
+}
+
+// Пиксели приходят в формате Pbgra32: B, G, R, A. Альфа здесь всегда 255.
+static string PixelAt(byte[] pixels, int x, int y)
+{
+    var offset = ((y * (int)Width) + x) * 4;
+    return $"#{pixels[offset + 2]:X2}{pixels[offset + 1]:X2}{pixels[offset]:X2}";
+}
+
+static Dictionary<string, int> CountColors(byte[] pixels, int left, int top, int right, int bottom)
+{
+    var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+    for (var y = top; y < bottom; y++)
+    {
+        for (var x = left; x < right; x++)
+        {
+            var color = PixelAt(pixels, x, y);
+            result[color] = result.GetValueOrDefault(color) + 1;
+        }
+    }
+
+    return result;
+}
+
+// Средняя яркость кадра: подтверждает, что тема тёмная, а не просто «фон такого-то цвета».
+static double AverageLuminance(byte[] pixels)
+{
+    double sum = 0;
+
+    for (var i = 0; i < pixels.Length; i += 4)
+    {
+        sum += (0.2126 * pixels[i + 2]) + (0.7152 * pixels[i + 1]) + (0.0722 * pixels[i]);
+    }
+
+    return sum / (pixels.Length / 4.0);
+}
+
+static IEnumerable<T> FindAll<T>(DependencyObject root) where T : DependencyObject
+{
+    var count = VisualTreeHelper.GetChildrenCount(root);
+    for (var i = 0; i < count; i++)
+    {
+        var child = VisualTreeHelper.GetChild(root, i);
+
+        if (child is T match)
+        {
+            yield return match;
+        }
+
+        foreach (var descendant in FindAll<T>(child))
+        {
+            yield return descendant;
+        }
+    }
+}
+
+// Поднимается от каталога сборки к корню решения (там лежит .slnx).
+static string FindRepositoryRoot()
+{
+    var directory = new DirectoryInfo(AppContext.BaseDirectory);
+
+    while (directory is not null)
+    {
+        if (File.Exists(Path.Combine(directory.FullName, "GModAssetPacker.slnx")))
+        {
+            return directory.FullName;
+        }
+
+        directory = directory.Parent;
+    }
+
+    return Environment.CurrentDirectory;
+}
+
+// Собирает .ico из векторного логотипа. Кадры хранятся как PNG — так делает и Windows.
+static void GenerateIcon(DrawingImage logo, string destinationPath)
+{
+    int[] sizes = [16, 24, 32, 48, 64, 128, 256];
+    var frames = new List<(int Size, byte[] Png)>();
+
+    foreach (var size in sizes)
+    {
+        var visual = new DrawingVisual();
+
+        using (var context = visual.RenderOpen())
+        {
+            context.DrawImage(logo, new Rect(0, 0, size, size));
+        }
+
+        var bitmap = new RenderTargetBitmap(size, size, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(visual);
+
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(bitmap));
+
+        using var buffer = new MemoryStream();
+        encoder.Save(buffer);
+        frames.Add((size, buffer.ToArray()));
+    }
+
+    Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+
+    using var file = File.Create(destinationPath);
+    using var writer = new BinaryWriter(file);
+
+    // ICONDIR
+    writer.Write((ushort)0);            // reserved
+    writer.Write((ushort)1);            // type: icon
+    writer.Write((ushort)frames.Count); // count
+
+    var offset = 6 + (frames.Count * 16);
+
+    // ICONDIRENTRY
+    foreach (var (size, png) in frames)
+    {
+        writer.Write((byte)(size >= 256 ? 0 : size)); // width (0 = 256)
+        writer.Write((byte)(size >= 256 ? 0 : size)); // height
+        writer.Write((byte)0);                        // palette colours
+        writer.Write((byte)0);                        // reserved
+        writer.Write((ushort)1);                      // colour planes
+        writer.Write((ushort)32);                     // bits per pixel
+        writer.Write(png.Length);
+        writer.Write(offset);
+
+        offset += png.Length;
+    }
+
+    foreach (var (_, png) in frames)
+    {
+        writer.Write(png);
+    }
+}
+
+// Рисует баннер для README в палитре приложения. Рендер идёт в двойном масштабе,
+// чтобы на GitHub картинка оставалась резкой на экранах с высокой плотностью.
+static void GenerateBanner(DrawingImage logo, string destinationPath)
+{
+    const double Width = 1280;
+    const double Height = 340;
+    const double Scale = 2;
+
+    var visual = new DrawingVisual();
+
+    using (var dc = visual.RenderOpen())
+    {
+        dc.PushTransform(new ScaleTransform(Scale, Scale));
+
+        // Фон: мягкий градиент от поверхности к почти чёрному.
+        var background = new LinearGradientBrush(
+            Color.FromRgb(0x23, 0x23, 0x2C),
+            Color.FromRgb(0x13, 0x13, 0x18),
+            new Point(0, 0),
+            new Point(1, 1));
+        dc.DrawRectangle(background, null, new Rect(0, 0, Width, Height));
+
+        // Техническая сетка — намёк на чертёж/компиляцию.
+        var gridPen = new Pen(new SolidColorBrush(Color.FromArgb(0x12, 0xFF, 0xFF, 0xFF)), 1);
+
+        for (double x = 0; x <= Width; x += 40)
+        {
+            dc.DrawLine(gridPen, new Point(x, 0), new Point(x, Height));
+        }
+
+        for (double y = 0; y <= Height; y += 40)
+        {
+            dc.DrawLine(gridPen, new Point(0, y), new Point(Width, y));
+        }
+
+        // Свечение акцента за логотипом.
+        var glow = new RadialGradientBrush(
+            Color.FromArgb(0x4A, 0x11, 0x94, 0xF0),
+            Color.FromArgb(0x00, 0x11, 0x94, 0xF0));
+        dc.DrawEllipse(glow, null, new Point(200, 40), 520, 360);
+
+        // Полоса-акцент слева: синий переходит в маджентовый.
+        var stripe = new LinearGradientBrush(
+            Color.FromRgb(0x11, 0x94, 0xF0),
+            Color.FromRgb(0xFF, 0x00, 0xDC),
+            new Point(0, 0),
+            new Point(0, 1));
+        dc.DrawRectangle(stripe, null, new Rect(0, 0, 7, Height));
+
+        // Логотип.
+        dc.DrawImage(logo, new Rect(76, 92, 156, 156));
+
+        var culture = CultureInfo.GetCultureInfo("ru-RU");
+        var titleFace = new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+        var bodyFace = new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+
+        var title = new FormattedText(
+            "GMod Asset Packer",
+            culture,
+            FlowDirection.LeftToRight,
+            titleFace,
+            58,
+            new SolidColorBrush(Color.FromRgb(0xF2, 0xF3, 0xF5)),
+            1.0);
+        dc.DrawText(title, new Point(282, 88));
+
+        var subtitle = new FormattedText(
+            "Находит кастомные ассеты карты и упаковывает их в аддон Garry's Mod или внутрь .bsp",
+            culture,
+            FlowDirection.LeftToRight,
+            bodyFace,
+            22,
+            new SolidColorBrush(Color.FromRgb(0x9A, 0xA0, 0xAC)),
+            1.0);
+        dc.DrawText(subtitle, new Point(286, 168));
+
+        // Чипы с технологиями.
+        var chipX = 286.0;
+        const double chipY = 224;
+        const double chipHeight = 38;
+
+        foreach (var label in new[] { ".NET 10 · C# 14", "WPF · MVVM", "VMF · BSP · VPK" })
+        {
+            var chipText = new FormattedText(
+                label,
+                culture,
+                FlowDirection.LeftToRight,
+                bodyFace,
+                17,
+                new SolidColorBrush(Color.FromRgb(0xCF, 0xD4, 0xDC)),
+                1.0);
+
+            var chipWidth = chipText.Width + 34;
+
+            dc.DrawRoundedRectangle(
+                new SolidColorBrush(Color.FromArgb(0x30, 0x11, 0x94, 0xF0)),
+                new Pen(new SolidColorBrush(Color.FromArgb(0x88, 0x11, 0x94, 0xF0)), 1),
+                new Rect(chipX, chipY, chipWidth, chipHeight),
+                19,
+                19);
+
+            dc.DrawText(chipText, new Point(chipX + 17, chipY + 9));
+            chipX += chipWidth + 12;
+        }
+
+        // Подпись справа снизу: главное техническое требование проекта.
+        var caption = new FormattedText(
+            "LUMP_PAKFILE · без сжатия",
+            culture,
+            FlowDirection.LeftToRight,
+            new Typeface(new FontFamily("Consolas"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal),
+            16,
+            new SolidColorBrush(Color.FromRgb(0x6C, 0x70, 0x78)),
+            1.0);
+        dc.DrawText(caption, new Point(Width - caption.Width - 40, Height - 44));
+
+        dc.Pop();
+    }
+
+    var bitmap = new RenderTargetBitmap(
+        (int)(Width * Scale),
+        (int)(Height * Scale),
+        96,
+        96,
+        PixelFormats.Pbgra32);
+    bitmap.Render(visual);
+
+    Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+
+    var encoder = new PngBitmapEncoder();
+    encoder.Frames.Add(BitmapFrame.Create(bitmap));
+
+    using var file = File.Create(destinationPath);
+    encoder.Save(file);
+}

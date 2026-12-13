@@ -1,0 +1,454 @@
+<Window x:Class="GModAssetPacker.UI.Views.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:vm="clr-namespace:GModAssetPacker.UI.ViewModels"
+        mc:Ignorable="d"
+        d:DataContext="{d:DesignInstance Type=vm:MainViewModel, IsDesignTimeCreatable=True}"
+        Title="GMod Asset Packer"
+        Width="1180"
+        Height="720"
+        MinWidth="900"
+        MinHeight="560"
+        Style="{StaticResource AppWindowStyle}"
+        WindowStartupLocation="CenterScreen">
+
+    <Window.Resources>
+        <!--  Штатный конвертер WPF: bool → Visibility. Свой писать не нужно.  -->
+        <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
+    </Window.Resources>
+
+    <!--  Разметка этапа 1: шапка, панель источника, таблица ассетов, панель итогов, строка состояния.  -->
+    <Grid Background="{StaticResource BackgroundBrush}" Margin="0">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!--  ====================  Шапка  ====================  -->
+        <Border Grid.Row="0" Style="{StaticResource ToolbarBorderStyle}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <Image Grid.Column="0"
+                       Width="40"
+                       Height="40"
+                       Margin="0,0,12,0"
+                       RenderOptions.BitmapScalingMode="HighQuality"
+                       Source="{DynamicResource Image.AppLogo}" />
+
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="GMod Asset Packer" />
+                    <TextBlock Style="{StaticResource CaptionTextStyle}"
+                               Text="Упаковка кастомных ассетов карты в аддон Garry's Mod или внутрь .bsp" />
+                </StackPanel>
+
+                <TextBlock Grid.Column="2"
+                           VerticalAlignment="Center"
+                           Style="{StaticResource MonoTextStyle}"
+                           Text="{Binding VersionText, Mode=OneWay}" />
+            </Grid>
+        </Border>
+
+        <!--  ====================  Панель источника  ====================  -->
+        <Border Grid.Row="1" Background="{StaticResource BackgroundBrush}" Padding="14">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="14" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <!--  Исходник карты  -->
+                <TextBlock Grid.Row="0"
+                           Grid.Column="0"
+                           Margin="0,0,0,6"
+                           Style="{StaticResource SectionTitleTextStyle}"
+                           Text="ИСХОДНИК КАРТЫ (.VMF / .BSP)" />
+
+                <Grid Grid.Row="1" Grid.Column="0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBox Grid.Column="0"
+                             Text="{Binding SourcePath, UpdateSourceTrigger=PropertyChanged}"
+                             ToolTip="Путь к .vmf или .bsp" />
+
+                    <Button Grid.Column="1"
+                            Margin="8,0,0,0"
+                            Command="{Binding BrowseSourceCommand}"
+                            Content="Обзор…" />
+                </Grid>
+
+                <!--  Папка Garry's Mod  -->
+                <TextBlock Grid.Row="2"
+                           Grid.Column="0"
+                           Margin="0,14,0,6"
+                           Style="{StaticResource SectionTitleTextStyle}"
+                           Text="ПАПКА GARRY'S MOD (ДЛЯ ПОИСКА АССЕТОВ)" />
+
+                <Grid Grid.Row="3" Grid.Column="0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBox Grid.Column="0"
+                             Text="{Binding GamePath, UpdateSourceTrigger=PropertyChanged}"
+                             ToolTip="Папка с garrysmod, hl2, cstrike: по ней проверяется, каких файлов не хватает" />
+
+                    <Button Grid.Column="1"
+                            Margin="8,0,0,0"
+                            Command="{Binding BrowseGamePathCommand}"
+                            Content="Обзор…" />
+                </Grid>
+
+                <!--  Папка результата  -->
+                <TextBlock Grid.Row="4"
+                           Grid.Column="0"
+                           Margin="0,14,0,6"
+                           Style="{StaticResource SectionTitleTextStyle}"
+                           Text="ПАПКА РЕЗУЛЬТАТА (АДДОН)" />
+
+                <Grid Grid.Row="5" Grid.Column="0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBox Grid.Column="0"
+                             Text="{Binding OutputPath, UpdateSourceTrigger=PropertyChanged}"
+                             ToolTip="Куда разложить материалы, модели и звуки" />
+
+                    <Button Grid.Column="1"
+                            Margin="8,0,0,0"
+                            Command="{Binding BrowseOutputCommand}"
+                            Content="Обзор…" />
+                </Grid>
+
+                <!--  Правая колонка: режим упаковки и запуск  -->
+                <StackPanel Grid.Row="0" Grid.RowSpan="6" Grid.Column="2" MinWidth="320">
+                    <TextBlock Style="{StaticResource SectionTitleTextStyle}" Text="СПОСОБ УПАКОВКИ" />
+
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                        <RadioButton Content="Аддон (папка)"
+                                     GroupName="PackTarget"
+                                     IsChecked="{Binding PackToAddonFolder}" />
+                        <RadioButton Content="Внутрь .bsp"
+                                     GroupName="PackTarget"
+                                     IsChecked="{Binding EmbedInBsp}" />
+                    </StackPanel>
+
+                    <TextBlock Margin="0,0,0,12"
+                               Style="{StaticResource CaptionTextStyle}"
+                               Text="{Binding TargetDescription}" />
+
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button Margin="0,0,8,0"
+                                Command="{Binding CancelCommand}"
+                                Content="Отмена"
+                                Style="{StaticResource DangerButtonStyle}" />
+
+                        <Button Margin="0,0,8,0"
+                                Command="{Binding ScanCommand}"
+                                Content="Сканировать"
+                                ToolTip="Разобрать карту и проверить, каких файлов не хватает в игре" />
+
+                        <Button Command="{Binding PackCommand}"
+                                Content="Упаковать"
+                                Style="{StaticResource AccentButtonStyle}"
+                                ToolTip="{Binding PackableCount, StringFormat=Упаковать {0} файлов}" />
+                    </StackPanel>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!--  ====================  Контент  ====================  -->
+        <Grid Grid.Row="2" Margin="14,0,14,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" MinWidth="420" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="300" MinWidth="240" />
+            </Grid.ColumnDefinitions>
+
+            <!--  Таблица ассетов  -->
+            <Border Grid.Column="0" Style="{StaticResource CardBorderStyle}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0" Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <TextBlock Grid.Column="0"
+                                   VerticalAlignment="Center"
+                                   Style="{StaticResource SectionTitleTextStyle}"
+                                   Text="НАЙДЕННЫЕ АССЕТЫ" />
+
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button Margin="0,0,6,0"
+                                    Command="{Binding RemoveAssetCommand}"
+                                    Content="Убрать"
+                                    MinWidth="0"
+                                    Style="{StaticResource GhostButtonStyle}" />
+                            <Button Command="{Binding ClearAssetsCommand}"
+                                    Content="Очистить"
+                                    MinWidth="0"
+                                    Style="{StaticResource GhostButtonStyle}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <ListView Grid.Row="1"
+                              ItemsSource="{Binding Assets}"
+                              SelectedItem="{Binding SelectedAsset}">
+                        <ListView.View>
+                            <GridView>
+                                <GridViewColumn Width="240" Header="Файл">
+                                    <GridViewColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding FileName}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip="{Binding LogicalPath}" />
+                                        </DataTemplate>
+                                    </GridViewColumn.CellTemplate>
+                                </GridViewColumn>
+
+                                <GridViewColumn Width="70" Header="Тип">
+                                    <GridViewColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock FontFamily="Consolas, Cascadia Mono, Courier New"
+                                                       Foreground="{StaticResource AccentBrush}"
+                                                       Text="{Binding TypeCode}"
+                                                       ToolTip="{Binding TypeText}" />
+                                        </DataTemplate>
+                                    </GridViewColumn.CellTemplate>
+                                </GridViewColumn>
+
+                                <GridViewColumn Width="110" Header="Состояние">
+                                    <GridViewColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding StatusText}">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding Status}" Value="Resolved">
+                                                                <Setter Property="Foreground" Value="{StaticResource SuccessBrush}" />
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding Status}" Value="Packed">
+                                                                <Setter Property="Foreground" Value="{StaticResource AccentBrush}" />
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding Status}" Value="Missing">
+                                                                <Setter Property="Foreground" Value="{StaticResource ErrorBrush}" />
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding Status}" Value="Failed">
+                                                                <Setter Property="Foreground" Value="{StaticResource ErrorBrush}" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </DataTemplate>
+                                    </GridViewColumn.CellTemplate>
+                                </GridViewColumn>
+
+                                <GridViewColumn Width="80" Header="Размер">
+                                    <GridViewColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock HorizontalAlignment="Right"
+                                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                                       Text="{Binding SizeText}" />
+                                        </DataTemplate>
+                                    </GridViewColumn.CellTemplate>
+                                </GridViewColumn>
+
+                                <GridViewColumn Width="200" Header="Источник">
+                                    <GridViewColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock FontFamily="Consolas, Cascadia Mono, Courier New"
+                                                       FontSize="11.5"
+                                                       Foreground="{StaticResource TextDisabledBrush}"
+                                                       Text="{Binding OriginText}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip="{Binding LogicalPath}" />
+                                        </DataTemplate>
+                                    </GridViewColumn.CellTemplate>
+                                </GridViewColumn>
+                            </GridView>
+                        </ListView.View>
+                    </ListView>
+
+                    <!--  Заглушка пустого списка  -->
+                    <TextBlock Grid.Row="1"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               Foreground="{StaticResource TextDisabledBrush}"
+                               IsHitTestVisible="False"
+                               Text="Список пуст — выберите исходник карты и нажмите «Сканировать»">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding HasAssets}" Value="False">
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                </Grid>
+            </Border>
+
+            <GridSplitter Grid.Column="1"
+                          Width="6"
+                          Margin="8,0"
+                          HorizontalAlignment="Stretch"
+                          Background="Transparent"
+                          ResizeBehavior="PreviousAndNext" />
+
+            <!--  Панель итогов и опций  -->
+            <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource SectionTitleTextStyle}" Text="ИТОГИ" />
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock Grid.Row="0" Grid.Column="0" Margin="0,0,0,6" Text="Всего ссылок" Foreground="{StaticResource TextSecondaryBrush}" />
+                                <TextBlock Grid.Row="0" Grid.Column="1" Margin="0,0,0,6" Style="{StaticResource MetricTextStyle}" Text="{Binding TotalCount}" />
+
+                                <TextBlock Grid.Row="1" Grid.Column="0" Margin="0,0,0,6" Text="Найдено" Foreground="{StaticResource TextSecondaryBrush}" />
+                                <TextBlock Grid.Row="1" Grid.Column="1" Margin="0,0,0,6" Style="{StaticResource MetricTextStyle}" Foreground="{StaticResource SuccessBrush}" Text="{Binding ResolvedCount}" />
+
+                                <TextBlock Grid.Row="2" Grid.Column="0" Margin="0,0,0,6" Text="Стандартные" Foreground="{StaticResource TextSecondaryBrush}" />
+                                <TextBlock Grid.Row="2" Grid.Column="1" Margin="0,0,0,6" Style="{StaticResource MetricTextStyle}" Foreground="{StaticResource TextSecondaryBrush}" Text="{Binding StockCount}" />
+
+                                <TextBlock Grid.Row="3" Grid.Column="0" Margin="0,0,0,6" Text="Проблемы" Foreground="{StaticResource TextSecondaryBrush}" />
+                                <TextBlock Grid.Row="3" Grid.Column="1" Margin="0,0,0,6" Style="{StaticResource MetricTextStyle}" Foreground="{StaticResource ErrorBrush}" Text="{Binding ProblemCount}" />
+
+                                <TextBlock Grid.Row="4" Grid.Column="0" Margin="0,0,0,6" Text="Упаковано" Foreground="{StaticResource TextSecondaryBrush}" />
+                                <TextBlock Grid.Row="4" Grid.Column="1" Margin="0,0,0,6" Style="{StaticResource MetricTextStyle}" Text="{Binding PackedCount}" />
+
+                                <TextBlock Grid.Row="5" Grid.Column="0" Text="К упаковке" Foreground="{StaticResource TextSecondaryBrush}" />
+                                <TextBlock Grid.Row="5" Grid.Column="1" Style="{StaticResource MetricTextStyle}" Text="{Binding PackableCount}" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource SectionTitleTextStyle}" Text="ФИЛЬТРЫ" />
+
+                            <CheckBox Content="Исключать стандартный контент" IsChecked="{Binding ExcludeStockContent}" />
+
+                            <Separator />
+
+                            <CheckBox Content="Материалы и текстуры" IsChecked="{Binding IncludeMaterials}" />
+                            <CheckBox Content="Модели" IsChecked="{Binding IncludeModels}" />
+                            <CheckBox Content="Звуки" IsChecked="{Binding IncludeSounds}" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12"
+                            Visibility="{Binding HasWarnings, Converter={StaticResource BooleanToVisibilityConverter}}">
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource SectionTitleTextStyle}"
+                                       Foreground="{StaticResource WarningBrush}"
+                                       Text="ЗАМЕЧАНИЯ" />
+
+                            <ItemsControl ItemsSource="{Binding Warnings}" MaxHeight="160">
+                                <ItemsControl.Template>
+                                    <ControlTemplate TargetType="ItemsControl">
+                                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                            <ItemsPresenter />
+                                        </ScrollViewer>
+                                    </ControlTemplate>
+                                </ItemsControl.Template>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Margin="0,0,0,6"
+                                                   FontSize="11.5"
+                                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                                   Text="{Binding}"
+                                                   TextWrapping="Wrap" />
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource CardBorderStyle}">
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource SectionTitleTextStyle}" Text="ПОСЛЕ УПАКОВКИ" />
+                            <CheckBox Content="Открыть папку в проводнике" IsChecked="{Binding RevealOutputWhenDone}" />
+                            <Button HorizontalAlignment="Left"
+                                    Command="{Binding RevealOutputCommand}"
+                                    Content="Показать результат" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!--  ====================  Строка состояния  ====================  -->
+        <Border Grid.Row="3"
+                Background="{StaticResource SurfaceBrush}"
+                BorderBrush="{StaticResource BorderSubtleBrush}"
+                BorderThickness="0,1,0,0"
+                Padding="14,8">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="180" />
+                </Grid.ColumnDefinitions>
+
+                <TextBlock Grid.Column="0"
+                           VerticalAlignment="Center"
+                           Foreground="{StaticResource TextSecondaryBrush}"
+                           Text="{Binding StatusText}"
+                           TextTrimming="CharacterEllipsis" />
+
+                <ProgressBar Grid.Column="1"
+                             VerticalAlignment="Center"
+                             IsIndeterminate="{Binding ProgressIsIndeterminate}"
+                             Maximum="100"
+                             Value="{Binding ProgressValue}" />
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

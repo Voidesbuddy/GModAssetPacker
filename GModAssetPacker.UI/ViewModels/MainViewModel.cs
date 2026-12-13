@@ -1,0 +1,613 @@
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
+using System.IO;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using GModAssetPacker.Core.Filters;
+using GModAssetPacker.Core.Models;
+using GModAssetPacker.Core.Packers;
+using GModAssetPacker.Core.Resolvers;
+using GModAssetPacker.Core.Scanners;
+using GModAssetPacker.UI.Services;
+
+namespace GModAssetPacker.UI.ViewModels;
+
+/// <summary>
+/// Главная ViewModel приложения. Связывает интерфейс с конвейером ядра:
+/// разбор карты → поиск файлов в игре → отбор того, что нужно упаковать.
+/// </summary>
+public sealed partial class MainViewModel : ObservableObject, IDisposable
+{
+    private readonly IFileDialogService _shell;
+    private readonly MapScanner _mapScanner = new();
+
+    private GamePathResolver? _resolver;
+    private CancellationTokenSource? _cts;
+    private bool _disposed;
+
+    /// <summary>Конструктор для дизайнера (Blend/VS) — без параметров, чтобы работал DesignInstance.</summary>
+    public MainViewModel()
+        : this(new FileDialogService())
+    {
+    }
+
+    /// <summary>Основной конструктор: зависимости приходят извне (позже — из DI-контейнера).</summary>
+    public MainViewModel(IFileDialogService shell)
+    {
+        _shell = shell;
+        Assets.CollectionChanged += OnAssetsCollectionChanged;
+    }
+
+    /// <summary>Найденные ассеты — то, что видно в таблице.</summary>
+    public ObservableCollection<AssetItem> Assets { get; } = [];
+
+    /// <summary>Замечания разбора: битые ссылки, неизвестные значения, проблемы чтения.</summary>
+    public ObservableCollection<string> Warnings { get; } = [];
+
+    //  ===========================  Пути  ===========================
+
+    /// <summary>Исходник карты: файл <c>.vmf</c> или <c>.bsp</c>.</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(ScanCommand))]
+    private string _sourcePath = string.Empty;
+
+    /// <summary>Папка установленного Garry's Mod — по ней ищутся файлы ассетов.</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(ScanCommand))]
+    private string _gamePath = string.Empty;
+
+    /// <summary>Куда складывать результат (папка аддона; для режима «в .bsp» не обязательна).</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(PackCommand))]
+    private string _outputPath = string.Empty;
+
+    /// <summary>Режим упаковки: папка аддона или LUMP_PAKFILE внутри карты.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PackToAddonFolder))]
+    [NotifyPropertyChangedFor(nameof(EmbedInBsp))]
+    [NotifyPropertyChangedFor(nameof(TargetDescription))]
+    [NotifyCanExecuteChangedFor(nameof(PackCommand))]
+    private PackTarget _target = PackTarget.AddonFolder;
+
+    //  ===========================  Состояние  ===========================
+
+    /// <summary>Идёт длительная операция (сканирование, поиск, упаковка).</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsIdle))]
+    [NotifyCanExecuteChangedFor(nameof(ScanCommand))]
+    [NotifyCanExecuteChangedFor(nameof(PackCommand))]
+    [NotifyCanExecuteChangedFor(nameof(CancelCommand))]
+    [NotifyCanExecuteChangedFor(nameof(ClearAssetsCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RemoveAssetCommand))]
+    private bool _isBusy;
+
+    /// <summary>Строка состояния внизу окна.</summary>
+    [ObservableProperty]
+    private string _statusText = "Выберите исходник карты (.vmf или .bsp) и папку Garry's Mod.";
+
+    /// <summary>Прогресс 0..100.</summary>
+    [ObservableProperty]
+    private double _progressValue;
+
+    /// <summary>Неопределённый прогресс — для этапов без общего количества.</summary>
+    [ObservableProperty]
+    private bool _progressIsIndeterminate;
+
+    /// <summary>Выделенный в таблице ассет.</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(RemoveAssetCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RevealAssetCommand))]
+    private AssetItem? _selectedAsset;
+
+    //  ===========================  Опции  ===========================
+
+    /// <summary>Исключать стандартный контент (HL2, CS:S, сам Garry's Mod).</summary>
+    [ObservableProperty]
+    private bool _excludeStockContent = true;
+
+    /// <summary>Включать материалы (VMT) и текстуры (VTF).</summary>
+    [ObservableProperty]
+    private bool _includeMaterials = true;
+
+    /// <summary>Включать модели (MDL и компаньоны).</summary>
+    [ObservableProperty]
+    private bool _includeModels = true;
+
+    /// <summary>Включать звуки.</summary>
+    [ObservableProperty]
+    private bool _includeSounds = true;
+
+    /// <summary>Открыть проводник после успешной упаковки.</summary>
+    [ObservableProperty]
+    private bool _revealOutputWhenDone = true;
+
+    //  ===========================  Вычисляемые свойства  ===========================
+
+    /// <summary>Обратная сторона <see cref="IsBusy"/>.</summary>
+    public bool IsIdle => !IsBusy;
+
+    /// <summary>Есть ли что показывать в таблице.</summary>
+    public bool HasAssets => Assets.Count > 0;
+
+    /// <summary>Есть ли замечания.</summary>
+    public bool HasWarnings => Warnings.Count > 0;
+
+    /// <summary>Всего ссылок на ассеты.</summary>
+    public int TotalCount => Assets.Count;
+
+    /// <summary>Найдено в кастомном контенте — можно упаковывать.</summary>
+    public int ResolvedCount => Assets.Count(static a => a.Status == AssetStatus.Resolved);
+
+    /// <summary>Уже есть в стандартном контенте игры.</summary>
+    public int StockCount => Assets.Count(static a => a.Status == AssetStatus.Stock);
+
+    /// <summary>Не найдено или не читается.</summary>
+    public int ProblemCount => Assets.Count(static a => a.IsProblem);
+
+    /// <summary>Уже записано в контейнер.</summary>
+    public int PackedCount => Assets.Count(static a => a.Status == AssetStatus.Packed);
+
+    /// <summary>Сколько файлов реально попадёт в сборку с учётом фильтров.</summary>
+    public int PackableCount
+    {
+        get
+        {
+            var types = AssetTypeFilter.FromFlags(IncludeMaterials, IncludeModels, IncludeSounds);
+            var stock = new StockContentFilter(ExcludeStockContent, _resolver);
+
+            return Assets.Count(asset => asset.Status == AssetStatus.Resolved
+                                         && types.ShouldInclude(asset)
+                                         && stock.ShouldInclude(asset));
+        }
+    }
+
+    /// <summary>Двусторонняя привязка для переключателя «Аддон (папка)».</summary>
+    public bool PackToAddonFolder
+    {
+        get => Target == PackTarget.AddonFolder;
+        set
+        {
+            if (value)
+            {
+                Target = PackTarget.AddonFolder;
+            }
+        }
+    }
+
+    /// <summary>Двусторонняя привязка для переключателя «Внутрь .bsp».</summary>
+    public bool EmbedInBsp
+    {
+        get => Target == PackTarget.EmbeddedBsp;
+        set
+        {
+            if (value)
+            {
+                Target = PackTarget.EmbeddedBsp;
+            }
+        }
+    }
+
+    /// <summary>Пояснение к выбранному режиму упаковки.</summary>
+    public string TargetDescription => Target.ToDescription();
+
+    /// <summary>Версия сборки для шапки окна.</summary>
+    public static string VersionText
+        => $"v{typeof(MainViewModel).Assembly.GetName().Version?.ToString(3) ?? "0.1.0"}";
+
+    //  ===========================  Команды: пути  ===========================
+
+    /// <summary>Выбор исходника карты.</summary>
+    [RelayCommand]
+    private void BrowseSource()
+    {
+        const string filter =
+            "Карты Source (*.vmf;*.bsp)|*.vmf;*.bsp|"
+            + "Исходники VMF (*.vmf)|*.vmf|"
+            + "Скомпилированные карты (*.bsp)|*.bsp|"
+            + "Все файлы (*.*)|*.*";
+
+        var picked = _shell.PickFile("Выберите исходник карты", filter, SourcePath);
+        if (picked is not null)
+        {
+            SourcePath = picked;
+            StatusText = $"Источник: {picked}";
+        }
+    }
+
+    /// <summary>Выбор папки Garry's Mod.</summary>
+    [RelayCommand]
+    private void BrowseGamePath()
+    {
+        var picked = _shell.PickFolder("Выберите папку Garry's Mod (где лежит garrysmod)", GamePath);
+        if (picked is not null)
+        {
+            GamePath = picked;
+            ResetResolver();
+            StatusText = $"Игра: {picked}";
+        }
+    }
+
+    /// <summary>Выбор папки для аддона.</summary>
+    [RelayCommand]
+    private void BrowseOutput()
+    {
+        var picked = _shell.PickFolder("Выберите папку результата", OutputPath);
+        if (picked is not null)
+        {
+            OutputPath = picked;
+            StatusText = $"Папка результата: {picked}";
+        }
+    }
+
+    /// <summary>Показать папку результата в проводнике.</summary>
+    [RelayCommand(CanExecute = nameof(HasOutputPath))]
+    private void RevealOutput() => _shell.RevealInExplorer(OutputPath);
+
+    //  ===========================  Команды: работа  ===========================
+
+    /// <summary>Разбор карты и поиск файлов ассетов в игре.</summary>
+    [RelayCommand(CanExecute = nameof(CanScan))]
+    private async Task ScanAsync(CancellationToken cancellationToken)
+    {
+        _cts?.Dispose();
+        _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = _cts.Token;
+
+        IsBusy = true;
+        ProgressValue = 0;
+        ProgressIsIndeterminate = true;
+        Warnings.Clear();
+
+        try
+        {
+            var progress = new Progress<ScanProgress>(OnProgress);
+
+            var outcome = await _mapScanner.ScanAsync(SourcePath, progress, token).ConfigureAwait(true);
+
+            Assets.Clear();
+            foreach (var asset in outcome.Assets)
+            {
+                Assets.Add(asset);
+            }
+
+            foreach (var warning in outcome.Result.Warnings)
+            {
+                Warnings.Add(warning);
+            }
+
+            OnPropertyChanged(nameof(HasWarnings));
+
+            StatusText = $"Разобрано: сущностей {outcome.Result.EntityCount}, граней {outcome.Result.BrushFaceCount}, "
+                         + $"уникальных ассетов {outcome.Assets.Count}.";
+
+            if (outcome.Result.EmbeddedFiles.Count > 0)
+            {
+                Warnings.Add($"В карте уже есть упакованные файлы: {outcome.Result.EmbeddedFiles.Count}.");
+            }
+
+            if (string.IsNullOrWhiteSpace(GamePath))
+            {
+                StatusText += " Укажите папку Garry's Mod, чтобы проверить наличие файлов.";
+                return;
+            }
+
+            await ResolveAssetsAsync(progress, token).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            StatusText = "Операция отменена.";
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"Ошибка: {ex.Message}";
+            Warnings.Add(ex.Message);
+            OnPropertyChanged(nameof(HasWarnings));
+        }
+        finally
+        {
+            IsBusy = false;
+            ProgressIsIndeterminate = false;
+            ProgressValue = 0;
+            _cts?.Dispose();
+            _cts = null;
+            RefreshCounters();
+        }
+    }
+
+    /// <summary>
+    /// Упаковка найденных ассетов в папку аддона или внутрь <c>.bsp</c>.
+    /// </summary>
+    [RelayCommand(CanExecute = nameof(CanPack))]
+    private async Task PackAsync(CancellationToken cancellationToken)
+    {
+        _cts?.Dispose();
+        _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = _cts.Token;
+
+        IsBusy = true;
+        ProgressValue = 0;
+        ProgressIsIndeterminate = false;
+
+        try
+        {
+            var sources = BuildPackSources();
+
+            if (sources.Count == 0)
+            {
+                StatusText = "Нечего упаковывать: нет найденных файлов, подходящих под фильтры.";
+                return;
+            }
+
+            var progress = new Progress<PackProgress>(OnPackProgress);
+            var result = Target == PackTarget.AddonFolder
+                ? await new AddonFolderPacker().PackAsync(OutputPath, sources, progress, token).ConfigureAwait(true)
+                : await BspPakPacker.PackAsync(SourcePath, ResolveBspOutputPath(), sources, progress, token).ConfigureAwait(true);
+
+            foreach (var warning in result.Warnings)
+            {
+                Warnings.Add(warning);
+            }
+
+            OnPropertyChanged(nameof(HasWarnings));
+
+            StatusText = $"Упаковка завершена. {result.Summary}";
+            if (result.FailedCount > 0)
+            {
+                StatusText += $" Не удалось: {result.FailedCount}.";
+            }
+
+            if (RevealOutputWhenDone)
+            {
+                _shell.RevealInExplorer(result.OutputPath);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            StatusText = "Упаковка отменена.";
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"Ошибка упаковки: {ex.Message}";
+            Warnings.Add(ex.Message);
+            OnPropertyChanged(nameof(HasWarnings));
+        }
+        finally
+        {
+            IsBusy = false;
+            ProgressIsIndeterminate = false;
+            ProgressValue = 0;
+            _cts?.Dispose();
+            _cts = null;
+            RefreshCounters();
+        }
+    }
+
+    /// <summary>Отмена текущей длительной операции.</summary>
+    [RelayCommand(CanExecute = nameof(CanCancel))]
+    private void Cancel() => _cts?.Cancel();
+
+    /// <summary>Очистить список найденных ассетов.</summary>
+    [RelayCommand(CanExecute = nameof(CanClearAssets))]
+    private void ClearAssets()
+    {
+        Assets.Clear();
+        Warnings.Clear();
+        OnPropertyChanged(nameof(HasWarnings));
+        StatusText = "Список очищен.";
+    }
+
+    /// <summary>Убрать выделенный ассет из списка.</summary>
+    [RelayCommand(CanExecute = nameof(CanRemoveAsset))]
+    private void RemoveAsset()
+    {
+        if (SelectedAsset is null)
+        {
+            return;
+        }
+
+        var removed = SelectedAsset;
+        Assets.Remove(removed);
+        StatusText = $"Убран из списка: {removed.LogicalPath}";
+    }
+
+    /// <summary>Показать файл выделенного ассета в проводнике.</summary>
+    [RelayCommand(CanExecute = nameof(CanRevealAsset))]
+    private void RevealAsset()
+    {
+        if (SelectedAsset?.SourceFile is { Length: > 0 } file)
+        {
+            _shell.RevealInExplorer(file);
+        }
+    }
+
+    //  ===========================  Внутреннее  ===========================
+
+    /// <summary>Второй проход: поиск файлов и раскрытие зависимостей материалов.</summary>
+    private async Task ResolveAssetsAsync(IProgress<ScanProgress> progress, CancellationToken token)
+    {
+        var searchPaths = GameSearchPaths.FromInstallRoot(GamePath);
+        if (searchPaths.Count == 0)
+        {
+            Warnings.Add($"В «{GamePath}» не найдена папка garrysmod — поиск файлов пропущен.");
+            OnPropertyChanged(nameof(HasWarnings));
+            return;
+        }
+
+        ResetResolver();
+
+        // Открытие оглавлений VPK — дисковые операции, поэтому на пуле потоков.
+        _resolver = await Task.Run(() => new GamePathResolver(searchPaths), token).ConfigureAwait(true);
+
+        var service = new AssetResolutionService(_resolver);
+        var summary = await service.ResolveAsync(Assets, progress, token).ConfigureAwait(true);
+
+        foreach (var dependency in summary.Dependencies)
+        {
+            Assets.Add(dependency);
+        }
+
+        await Task.Run(
+            () => _resolver.PreloadArchives(),
+            token).ConfigureAwait(true);
+
+        StatusText = $"Найдено: {summary.Resolved}, стандартных: {summary.Stock}, отсутствуют: {summary.Missing}"
+                     + $"; архивов VPK: {_resolver.ArchiveCount}. К упаковке: {PackableCount}.";
+
+        OnPropertyChanged(nameof(PackableCount));
+        PackCommand.NotifyCanExecuteChanged();
+    }
+
+    private void ResetResolver()
+    {
+        _resolver?.Dispose();
+        _resolver = null;
+    }
+
+    /// <summary>
+    /// Отбирает файлы для упаковки: найденные, проходящие фильтры, с доступным содержимым.
+    /// </summary>
+    private List<PackSource> BuildPackSources()
+    {
+        var types = AssetTypeFilter.FromFlags(IncludeMaterials, IncludeModels, IncludeSounds);
+        var stock = new StockContentFilter(ExcludeStockContent, _resolver);
+        var sources = new List<PackSource>();
+
+        foreach (var asset in Assets)
+        {
+            if (asset.Status != AssetStatus.Resolved || !types.ShouldInclude(asset) || !stock.ShouldInclude(asset))
+            {
+                continue;
+            }
+
+            // Файл может лежать в VPK — тогда читаем через резолвер, иначе прямо с диска.
+            var resolved = _resolver?.Resolve(asset.LogicalPath);
+
+            if (resolved is not null)
+            {
+                sources.Add(new PackSource(asset, resolved.OpenRead));
+                continue;
+            }
+
+            if (asset.SourceFile is { Length: > 0 } path && File.Exists(path))
+            {
+                sources.Add(new PackSource(asset, () => File.OpenRead(path)));
+            }
+        }
+
+        return sources;
+    }
+
+    /// <summary>Куда писать карту: в папку результата или рядом с исходником, но не поверх него.</summary>
+    private string ResolveBspOutputPath()
+    {
+        var fileName = Path.GetFileName(SourcePath);
+        var sourceFull = Path.GetFullPath(SourcePath);
+
+        if (!string.IsNullOrWhiteSpace(OutputPath))
+        {
+            var candidate = Path.GetFullPath(Path.Combine(OutputPath, fileName));
+
+            return string.Equals(candidate, sourceFull, StringComparison.OrdinalIgnoreCase)
+                ? Path.Combine(OutputPath, Path.GetFileNameWithoutExtension(fileName) + ".packed.bsp")
+                : candidate;
+        }
+
+        var directory = Path.GetDirectoryName(sourceFull) ?? ".";
+        return Path.Combine(directory, Path.GetFileNameWithoutExtension(fileName) + ".packed.bsp");
+    }
+
+    /// <summary>Обновляет строку состояния и прогресс при упаковке.</summary>
+    private void OnPackProgress(PackProgress progress)
+    {
+        StatusText = progress.Detail is { Length: > 0 }
+            ? $"{progress.Stage}: {progress.Detail}"
+            : progress.Stage;
+
+        ProgressIsIndeterminate = progress.Total == 0;
+        ProgressValue = progress.Percent;
+    }
+
+    /// <summary>Обновляет строку состояния по мере разбора.</summary>
+    private void OnProgress(ScanProgress progress)
+    {
+        StatusText = string.IsNullOrEmpty(progress.Detail)
+            ? progress.Stage
+            : $"{progress.Stage}: {progress.Detail}";
+
+        if (progress.Percent is { } percent)
+        {
+            ProgressIsIndeterminate = false;
+            ProgressValue = percent;
+        }
+        else
+        {
+            ProgressIsIndeterminate = true;
+        }
+    }
+
+    private void RefreshCounters()
+    {
+        OnPropertyChanged(nameof(HasAssets));
+        OnPropertyChanged(nameof(TotalCount));
+        OnPropertyChanged(nameof(ResolvedCount));
+        OnPropertyChanged(nameof(StockCount));
+        OnPropertyChanged(nameof(ProblemCount));
+        OnPropertyChanged(nameof(PackedCount));
+        OnPropertyChanged(nameof(PackableCount));
+
+        ClearAssetsCommand.NotifyCanExecuteChanged();
+        PackCommand.NotifyCanExecuteChanged();
+    }
+
+    private void OnAssetsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e) => RefreshCounters();
+
+    /// <inheritdoc />
+    protected override void OnPropertyChanged(PropertyChangedEventArgs e)
+    {
+        base.OnPropertyChanged(e);
+
+        // Фильтры меняют только счётчик «к упаковке» — статусы ассетов остаются как есть.
+        if (e.PropertyName is nameof(ExcludeStockContent) or nameof(IncludeMaterials)
+            or nameof(IncludeModels) or nameof(IncludeSounds))
+        {
+            OnPropertyChanged(nameof(PackableCount));
+            PackCommand.NotifyCanExecuteChanged();
+        }
+    }
+
+    //  ===========================  Условия доступности команд  ===========================
+
+    private bool CanScan() => !IsBusy && !string.IsNullOrWhiteSpace(SourcePath);
+
+    private bool CanPack()
+        => !IsBusy
+           && PackableCount > 0
+           && (Target == PackTarget.AddonFolder
+               ? !string.IsNullOrWhiteSpace(OutputPath)
+               : SourcePath.EndsWith(".bsp", StringComparison.OrdinalIgnoreCase));
+
+    private bool CanCancel() => IsBusy;
+
+    private bool CanClearAssets() => !IsBusy && Assets.Count > 0;
+
+    private bool HasOutputPath() => !string.IsNullOrWhiteSpace(OutputPath);
+
+    private bool CanRemoveAsset() => !IsBusy && SelectedAsset is not null;
+
+    private bool CanRevealAsset() => SelectedAsset?.SourceFile is { Length: > 0 };
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        Assets.CollectionChanged -= OnAssetsCollectionChanged;
+        _cts?.Dispose();
+        ResetResolver();
+    }
+}

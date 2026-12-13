@@ -1,0 +1,6 @@
+<Solution>
+  <Folder Name="/Projects/">
+    <Project Path="GModAssetPacker.Core/GModAssetPacker.Core.csproj" />
+    <Project Path="GModAssetPacker.UI/GModAssetPacker.UI.csproj" />
+  </Folder>
+</Solution>

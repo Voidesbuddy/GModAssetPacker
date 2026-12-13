@@ -1,0 +1,19 @@
+# Нормализация переводов строк: в репозитории LF, на диске — как принято в Windows.
+* text=auto eol=lf
+
+*.cs      text diff=csharp
+*.xaml    text
+*.csproj  text
+*.props   text
+*.slnx    text
+*.md      text
+*.txt     text
+*.json    text
+*.yml     text
+
+*.png     binary
+*.ico     binary
+*.svg     text
+*.dll     binary
+*.exe     binary
+*.zip     binary

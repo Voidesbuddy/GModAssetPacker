@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>GModAssetPacker.Core</RootNamespace>
+    <AssemblyName>GModAssetPacker.Core</AssemblyName>
+    <!-- Ядро не знает ничего о WPF/UI и не тянет Windows-зависимости:
+         любой UI (WPF, CLI, тесты) подключает его как обычную библиотеку. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Разбор KeyValues: VMF, VMT, а также .bsp ENTITIES lump. -->
+    <PackageReference Include="ValveKeyValue" />
+  </ItemGroup>
+
+</Project>
