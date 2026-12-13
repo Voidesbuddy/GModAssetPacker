@@ -15,6 +15,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using GModAssetPacker.Core.Models;
 using GModAssetPacker.Core.Updates;
 using GModAssetPacker.UI.Services;
@@ -153,6 +154,34 @@ var thread = new Thread(() =>
         // Кнопка «Упаковать» — акцентная, значит залита #1194F0.
         var totalAccent = CountColors(pixels, 0, 0, (int)Width, (int)Height).GetValueOrDefault("#1194F0");
         Check(totalAccent > logoRegion.GetValueOrDefault("#1194F0"), $"акцентная кнопка залита акцентом: {totalAccent} px всего");
+
+        Console.WriteLine("4c. Превью уведомления об обновлении");
+        // Уведомление скрыто по умолчанию, поэтому показываем его и снимаем отдельный кадр.
+        viewModel.UpdateNoticeKind = NoticeKind.Warning;
+        viewModel.UpdateNoticeTitle = "Доступна версия 0.3.0";
+        viewModel.UpdateNoticeMessage = "У вас 0.2.1. Архив 361 КБ — можно обновиться прямо отсюда.";
+        viewModel.UpdateAvailable = true;
+        viewModel.IsUpdateNoticeVisible = true;
+
+        // Анимация появления идёт от Opacity 0, поэтому без прокачки диспетчера кадр будет пустым:
+        // привязка обновляется на DispatcherPriority.DataBind, а анимация — по часам диспетчера.
+        PumpDispatcher(TimeSpan.FromMilliseconds(600));
+        host.UpdateLayout();
+
+        var noticePath = Path.Combine(outputDirectory, "ui-preview-update.png");
+        var noticeBitmap = SavePng(host, noticePath, Width, Height);
+        Check(new FileInfo(noticePath).Length > 10_000, $"превью уведомления записано: {noticePath}");
+
+        // Проверяем не файл, а пиксели: уведомление должно быть видно, а не просто «в дереве».
+        var noticePixels = new byte[(int)Width * (int)Height * 4];
+        noticeBitmap.CopyPixels(noticePixels, (int)Width * 4, 0);
+
+        var bottomBand = CountColors(noticePixels, 0, (int)Height - 90, (int)Width, (int)Height);
+        Check(bottomBand.GetValueOrDefault("#1194F0") > 20,
+            $"рамка уведомления видна внизу окна: {bottomBand.GetValueOrDefault("#1194F0")} px акцента");
+
+        viewModel.IsUpdateNoticeVisible = false;
+        viewModel.UpdateAvailable = false;
 
         Console.WriteLine("5. Иконка приложения из вектора Logo.xaml");
         var iconPath = Path.Combine(repositoryRoot, "GModAssetPacker.UI", "Assets", "app.ico");
@@ -351,6 +380,39 @@ static IEnumerable<T> FindAll<T>(DependencyObject root) where T : DependencyObje
             yield return descendant;
         }
     }
+}
+
+// Прокачивает очередь диспетчера заданное время: нужна, чтобы отработали привязки и анимации.
+static void PumpDispatcher(TimeSpan duration)
+{
+    var frame = new DispatcherFrame();
+
+    var timer = new DispatcherTimer(
+        duration,
+        DispatcherPriority.Normal,
+        (_, _) => frame.Continue = false,
+        Dispatcher.CurrentDispatcher);
+
+    timer.Start();
+    Dispatcher.PushFrame(frame);
+    timer.Stop();
+}
+
+// Сохраняет подготовленное дерево в PNG и возвращает кадр для проверки пикселей.
+static RenderTargetBitmap SavePng(FrameworkElement element, string destinationPath, double width, double height)
+{
+    var bitmap = new RenderTargetBitmap((int)width, (int)height, 96, 96, PixelFormats.Pbgra32);
+    bitmap.Render(element);
+
+    Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+
+    var encoder = new PngBitmapEncoder();
+    encoder.Frames.Add(BitmapFrame.Create(bitmap));
+
+    using var stream = File.Create(destinationPath);
+    encoder.Save(stream);
+
+    return bitmap;
 }
 
 // Проверяет уведомление об обновлении на подставном проверяльщике: сеть не нужна,
