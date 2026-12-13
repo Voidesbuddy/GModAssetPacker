@@ -443,6 +443,8 @@ static void UpdateNotice()
         $"в заголовке версия: «{withUpdate.UpdateNoticeTitle}»");
     Check(withUpdate.InstallUpdateCommand.CanExecute(null), "кнопка «Обновить» доступна");
     Check(!string.IsNullOrWhiteSpace(withUpdate.UpdateNoticeMessage), "текст уведомления заполнен");
+    Check(withUpdate.UpdateCheckSummary.Contains("0.2.0", StringComparison.Ordinal),
+        $"в шапке остаётся итог проверки: «{withUpdate.UpdateCheckSummary}»");
 
     withUpdate.DismissUpdateNoticeCommand.Execute(null);
     Check(!withUpdate.IsUpdateNoticeVisible, "уведомление скрывается кнопкой «Понятно»");
@@ -455,6 +457,8 @@ static void UpdateNotice()
     Check(!upToDate.UpdateAvailable, "обновление не предлагается");
     Check(upToDate.UpdateNoticeKind == NoticeKind.Success, "вид уведомления — успех");
     Check(!upToDate.InstallUpdateCommand.CanExecute(null), "кнопка «Обновить» скрыта");
+    Check(upToDate.UpdateCheckSummary.Contains("обновлений нет", StringComparison.Ordinal),
+        $"итог проверки остаётся в шапке: «{upToDate.UpdateCheckSummary}»");
 
     // 3. Проверка не удалась.
     var failed = Create(new StubUpdateChecker(current, UpdateCheckResult.Failed(current, "Нет сети")));

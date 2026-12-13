@@ -633,6 +633,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private double _updateProgress;
 
+    /// <summary>
+    /// Итог последней проверки — висит в шапке окна, пока не будет новой проверки.
+    /// </summary>
+    /// <remarks>
+    /// Нужен потому, что уведомление об отсутствии обновлений скрывается само: без этой строки
+    /// легко не заметить, что проверка вообще была.
+    /// </remarks>
+    [ObservableProperty]
+    private string _updateCheckSummary = string.Empty;
+
     //  ===========================  Команды: обновления  ===========================
 
     /// <summary>
@@ -662,18 +672,21 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     UpdateNoticeMessage = release.CanDownload
                         ? $"У вас {result.CurrentVersion.ToString(3)}. Архив {release.SizeText} — можно обновиться прямо отсюда."
                         : $"У вас {result.CurrentVersion.ToString(3)}. Скачать можно на странице релиза.";
+                    UpdateCheckSummary = $"доступна {release.VersionText}";
                     break;
 
                 case UpdateCheckStatus.UpToDate:
                     UpdateNoticeKind = NoticeKind.Success;
                     UpdateNoticeTitle = "Обновлений нет";
                     UpdateNoticeMessage = result.Message;
+                    UpdateCheckSummary = $"обновлений нет · проверено {DateTime.Now:HH:mm}";
                     break;
 
                 default:
                     UpdateNoticeKind = NoticeKind.Error;
                     UpdateNoticeTitle = "Не удалось проверить обновления";
                     UpdateNoticeMessage = result.Message;
+                    UpdateCheckSummary = "проверка не удалась";
                     break;
             }
 
