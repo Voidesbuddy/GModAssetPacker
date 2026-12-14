@@ -106,6 +106,13 @@ public sealed class AssetResolutionService(IGamePathResolver resolver, bool reso
             {
                 ApplyMatch(asset, match);
 
+                // Пустой файл в игре не работает никогда: так выглядят недокачанные аддоны
+                // и сломанные архивы. В консоли это «File too small» и «Can't create physics object».
+                if (match.Size == 0)
+                {
+                    AddProblem($"{asset.LogicalPath}: файл пустой (0 байт)");
+                }
+
                 if (match.MatchNote is not null)
                 {
                     nameMatched++;
@@ -340,10 +347,10 @@ public sealed class AssetResolutionService(IGamePathResolver resolver, bool reso
             return [];
         }
 
-        if (!MaterialDependencyScanner.TryReadDependencies(text, material.LogicalPath, out var references))
+        if (!MaterialDependencyScanner.TryReadDependencies(text, material.LogicalPath, out var references, out var problem))
         {
             // Такой материал движок не разберёт и напишет KeyValues Error в консоль.
-            AddProblem($"{asset.LogicalPath}: материал повреждён, движок его не прочитает");
+            AddProblem($"{asset.LogicalPath}: {problem ?? "материал повреждён"}");
             return [];
         }
 

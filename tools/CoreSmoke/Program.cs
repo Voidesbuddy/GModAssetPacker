@@ -1097,6 +1097,63 @@ async Task ModelPartsAsync()
             "UnLittwotexture, Proxies, (*TextureTransform*),", "materials/snow/broken.vmt", out _),
         "повреждённый материал не разбирается");
 
+    // 7b. Причина повреждения определяется точно: в консоли Garry's Mod это
+    // «got EOF instead of keyname» и «got NULL key».
+    Check(MaterialDependencyScanner.CheckIntegrity("VertexLitGeneric { \"$basetexture\" \"x\" }") is null,
+        "целый материал проходит проверку структуры");
+
+    var truncated = MaterialDependencyScanner.CheckIntegrity(
+        "UnlitGeneric { Proxies { TextureTransform { \"$basetexture\" \"x\" } }");
+
+    Check(truncated is not null && truncated.Contains("обрезан", StringComparison.Ordinal),
+        $"обрезанный материал распознан: «{truncated}»");
+
+    var withNull = MaterialDependencyScanner.CheckIntegrity("VertexlitGeneric\0 { \"a\" \"b\" }");
+
+    Check(withNull is not null && withNull.Contains("нулевые байты", StringComparison.Ordinal),
+        $"нулевой байт в материале распознан: «{withNull}»");
+
+    Check(MaterialDependencyScanner.CheckIntegrity(string.Empty)?.Contains("пустой", StringComparison.Ordinal) == true,
+        "пустой материал распознан");
+
+    Check(MaterialDependencyScanner.CheckIntegrity("VertexLitGeneric { \"a\" \"b\" }}")?.Contains("лишняя", StringComparison.Ordinal) == true,
+        "лишняя закрывающая скобка распознана");
+
+    Check(MaterialDependencyScanner.CheckIntegrity("VertexLitGeneric { \"a\" \"незакрытая }")?.Contains("кавычка", StringComparison.Ordinal) == true,
+        "незакрытая кавычка распознана");
+
+    // Комментарии не должны сбивать подсчёт скобок.
+    Check(MaterialDependencyScanner.CheckIntegrity(
+            "// комментарий с { скобкой\nVertexLitGeneric { \"a\" \"b\" } /* и тут } */") is null,
+        "скобки в комментариях не считаются");
+
+    Check(!MaterialDependencyScanner.TryReadDependencies(
+            "VertexlitGeneric\0 { }", "materials/snow/nul.vmt", out _, out var nulProblem),
+        "материал с нулевым байтом отвергается");
+    Check(nulProblem is not null && nulProblem.Contains("нулевые", StringComparison.Ordinal),
+        $"причина отказа передана наружу: «{nulProblem}»");
+
+    // 7c. Пустой файл попадает в замечания.
+    var emptyContent = Path.Combine(root, "empty-asset");
+    Write(Path.Combine(emptyContent, "materials", "empty", "blank.vmt"), string.Empty);
+    Write(Path.Combine(emptyContent, "materials", "empty", "ok.vmt"), "VertexLitGeneric { }");
+
+    using (var emptyResolver = new GamePathResolver(GameSearchPaths.FromInstallRoot(emptyContent)))
+    {
+        var emptyAssets = new List<AssetItem>
+        {
+            new() { LogicalPath = "materials/empty/blank.vmt", Type = AssetType.Material },
+            new() { LogicalPath = "materials/empty/ok.vmt", Type = AssetType.Material },
+        };
+
+        var emptySummary = await new AssetResolutionService(emptyResolver).ResolveAsync(emptyAssets);
+
+        Check(emptySummary.ProblemList.Any(p => p.Contains("blank.vmt", StringComparison.Ordinal)),
+            "пустой файл отмечен в замечаниях");
+        Check(!emptySummary.ProblemList.Any(p => p.Contains("ok.vmt", StringComparison.Ordinal)),
+            "целый материал в замечания не попал");
+    }
+
     // 8. Часть модели берётся из того же контейнера, что и сама модель.
     //    В аддоне лежит новая версия, в общей папке — старая; должна выбраться новая.
     var shared = Path.Combine(root, "model-parts-shared");

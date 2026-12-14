@@ -62,12 +62,34 @@ public static class MaterialDependencyScanner
         string vmtLogicalPath,
         out IReadOnlyList<AssetReference> references,
         AssetOrigin origin = AssetOrigin.Vmf)
+        => TryReadDependencies(vmtText, vmtLogicalPath, out references, out _, origin);
+
+    /// <summary>
+    /// Читает зависимости материала и объясняет, что с файлом не так.
+    /// </summary>
+    /// <param name="vmtText">Содержимое <c>.vmt</c>.</param>
+    /// <param name="vmtLogicalPath">Путь материала внутри игры.</param>
+    /// <param name="references">Найденные зависимости.</param>
+    /// <param name="problem">Описание проблемы или <see langword="null"/>, если файл целый.</param>
+    /// <param name="origin">Источник для записи в отчёт.</param>
+    /// <returns><see langword="false"/>, если файл повреждён.</returns>
+    public static bool TryReadDependencies(
+        string vmtText,
+        string vmtLogicalPath,
+        out IReadOnlyList<AssetReference> references,
+        out string? problem,
+        AssetOrigin origin = AssetOrigin.Vmf)
     {
         references = [];
+        problem = CheckIntegrity(vmtText);
+
+        if (problem is not null)
+        {
+            return false;
+        }
 
         if (string.IsNullOrWhiteSpace(vmtText))
         {
-            // Пустой файл тоже не материал, но и разбирать в нём нечего.
             return true;
         }
 
@@ -83,9 +105,10 @@ public static class MaterialDependencyScanner
 
             Collect(document.Root, blockName: document.Name, relativeDirectory, parentDirectory, vmtLogicalPath, origin, found, depth: 0);
         }
-        catch (KeyValueException)
+        catch (KeyValueException ex)
         {
-            // Такой материал движок тоже не прочитает: сообщаем наверх, а не молчим.
+            // Разборщик строже структурной проверки: раз он не смог, движок тоже не сможет.
+            problem = $"файл не разбирается ({ex.Message})";
             return false;
         }
 
@@ -97,6 +120,133 @@ public static class MaterialDependencyScanner
             .ToList();
 
         return true;
+    }
+
+    /// <summary>
+    /// Проверяет структуру материала независимо от разборщика.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// В консоли Garry's Mod повреждённые материалы выглядят так:
+    /// <c>KeyValues Error: RecursiveLoadFromBuffer: got EOF instead of keyname</c> или
+    /// <c>got NULL key</c>. Снаружи файл при этом выглядит нормально, поэтому проверка
+    /// идёт по самому содержимому.
+    /// </para>
+    /// <para>
+    /// Нулевой байт означает испорченный файл, а несбалансированные скобки — обрезанный:
+    /// именно так выглядят файлы, записанные не до конца.
+    /// </para>
+    /// </remarks>
+    /// <returns>Описание проблемы или <see langword="null"/>, если структура в порядке.</returns>
+    public static string? CheckIntegrity(string? vmtText)
+    {
+        if (vmtText is null)
+        {
+            return "содержимое не прочитано";
+        }
+
+        if (vmtText.Length == 0)
+        {
+            return "файл пустой";
+        }
+
+        if (vmtText.Contains('\0'))
+        {
+            return "файл содержит нулевые байты, движок не сможет его прочитать";
+        }
+
+        var depth = 0;
+        var inString = false;
+        var inBlockComment = false;
+        var inLineComment = false;
+
+        for (var i = 0; i < vmtText.Length; i++)
+        {
+            var current = vmtText[i];
+
+            if (inLineComment)
+            {
+                if (current == '\n')
+                {
+                    inLineComment = false;
+                }
+
+                continue;
+            }
+
+            if (inBlockComment)
+            {
+                if (current == '*' && i + 1 < vmtText.Length && vmtText[i + 1] == '/')
+                {
+                    inBlockComment = false;
+                    i++;
+                }
+
+                continue;
+            }
+
+            if (inString)
+            {
+                if (current == '\\')
+                {
+                    i++;
+                }
+                else if (current == '"')
+                {
+                    inString = false;
+                }
+
+                continue;
+            }
+
+            if (current == '/' && i + 1 < vmtText.Length)
+            {
+                if (vmtText[i + 1] == '/')
+                {
+                    inLineComment = true;
+                    i++;
+                    continue;
+                }
+
+                if (vmtText[i + 1] == '*')
+                {
+                    inBlockComment = true;
+                    i++;
+                    continue;
+                }
+            }
+
+            switch (current)
+            {
+                case '"':
+                    inString = true;
+                    break;
+                case '{':
+                    depth++;
+                    break;
+                case '}':
+                    depth--;
+
+                    if (depth < 0)
+                    {
+                        return "лишняя закрывающая скобка";
+                    }
+
+                    break;
+            }
+        }
+
+        if (inString)
+        {
+            return "незакрытая кавычка";
+        }
+
+        if (depth > 0)
+        {
+            return $"файл обрезан: не хватает закрывающих скобок ({depth})";
+        }
+
+        return null;
     }
 
     private static void Collect(
