@@ -23,13 +23,17 @@ public sealed class ResolvedAsset
         string container,
         long size,
         bool isStock,
-        Func<Stream> openRead)
+        Func<Stream> openRead,
+        string? matchNote = null,
+        string? actualPath = null)
     {
         LogicalPath = logicalPath;
         PhysicalPath = physicalPath;
         Container = container;
         Size = size;
         IsStock = isStock;
+        MatchNote = matchNote;
+        ActualPath = actualPath;
         _openRead = openRead;
     }
 
@@ -47,6 +51,15 @@ public sealed class ResolvedAsset
 
     /// <summary>Найден только в стандартном контенте игры — упаковывать не нужно.</summary>
     public bool IsStock { get; }
+
+    /// <summary>
+    /// Пометка о том, что файл найден не по точному пути, а по имени.
+    /// Показывается пользователю: путь в карте и путь на диске могут отличаться.
+    /// </summary>
+    public string? MatchNote { get; }
+
+    /// <summary>Настоящий путь файла, когда он отличается от записанного в карте.</summary>
+    public string? ActualPath { get; }
 
     /// <summary>Открывает содержимое файла для чтения.</summary>
     public Stream OpenRead() => _openRead();

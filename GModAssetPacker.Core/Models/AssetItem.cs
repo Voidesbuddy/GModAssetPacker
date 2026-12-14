@@ -114,6 +114,42 @@ public sealed class AssetItem : ObservableModelBase
         }
     }
 
+    /// <summary>
+    /// Пометка о неточном совпадении: файл нашли по имени, а не по пути из карты.
+    /// </summary>
+    public string? MatchNote
+    {
+        get;
+        set
+        {
+            if (field == value)
+            {
+                return;
+            }
+
+            field = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(SourceText));
+        }
+    }
+
+    /// <summary>Настоящий путь файла, когда он отличается от записанного в карте.</summary>
+    public string? ActualPath
+    {
+        get;
+        set
+        {
+            if (field == value)
+            {
+                return;
+            }
+
+            field = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(SourceText));
+        }
+    }
+
     /// <summary>Имя файла без пути — для колонки «Файл».</summary>
     public string FileName => Path.GetFileName(LogicalPath);
 
@@ -134,6 +170,30 @@ public sealed class AssetItem : ObservableModelBase
 
     /// <summary>Источник ссылки в читаемом виде (VMF, BSP, Вручную).</summary>
     public string OriginText => Origin.ToDisplayName();
+
+    /// <summary>
+    /// Колонка «Источник»: откуда ссылка и где нашёлся файл.
+    /// Если путь в карте и на диске разошлись, это видно прямо в таблице.
+    /// </summary>
+    public string SourceText
+    {
+        get
+        {
+            var text = OriginText;
+
+            if (!string.IsNullOrEmpty(Container))
+            {
+                text += $" · {Container}";
+            }
+
+            if (!string.IsNullOrEmpty(MatchNote))
+            {
+                text += $" · {MatchNote}";
+            }
+
+            return text;
+        }
+    }
 
     /// <summary>Человекочитаемый размер файла.</summary>
     public string SizeText => SizeBytes switch

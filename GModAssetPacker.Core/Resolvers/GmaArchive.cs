@@ -215,6 +215,15 @@ public sealed class GmaArchive : IAssetArchive
         }
     }
 
+    /// <inheritdoc />
+    public IEnumerable<ArchiveEntry> EnumerateEntries()
+    {
+        foreach (var (path, entry) in _entries)
+        {
+            yield return new ArchiveEntry(path, entry.Size);
+        }
+    }
+
     /// <summary>Читает строку с завершающим нулём.</summary>
     private static string ReadNullTerminatedString(BinaryReader reader)
     {

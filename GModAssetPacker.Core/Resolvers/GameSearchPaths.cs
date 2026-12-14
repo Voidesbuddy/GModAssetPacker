@@ -3,25 +3,32 @@ using ValveKeyValue;
 
 namespace GModAssetPacker.Core.Resolvers;
 
+/// <summary>Итог определения мест поиска вместе с пояснениями для пользователя.</summary>
+/// <param name="Paths">Найденные места поиска в порядке приоритета.</param>
+/// <param name="Notes">Что проверено и что не найдено — показывается в интерфейсе.</param>
+public readonly record struct SearchPathDiscovery(
+    IReadOnlyList<GameSearchPath> Paths,
+    IReadOnlyList<string> Notes);
+
 /// <summary>
 /// Строит список корней поиска по установленному Garry's Mod.
 /// </summary>
 /// <remarks>
 /// <para>
 /// Порядок повторяет то, как ищет файлы движок: сначала контент, который игрок поставил сам
-/// (распакованные аддоны, архивы GMA, подписки мастерской), затем базовая игра и смонтированные
-/// игры вроде HL2 и CS:S.
+/// (распакованные аддоны, архивы GMA, подписки мастерской, точки монтирования из <c>mount.cfg</c>),
+/// затем <c>garrysmod</c> с его VPK и смонтированные игры вроде HL2 и CS:S.
 /// </para>
 /// <para>
 /// Корнем считается папка, внутри которой лежат каталоги ассетов (<c>materials</c>, <c>models</c>,
 /// <c>sound</c> и прочие). Такие папки ищутся рекурсивно: аддоны часто распаковывают так, что
-/// в <c>addons</c> попадает папка-контейнер, а внутри неё ещё несколько аддонов, и путь к ассету
-/// оказывается глубже на один или два уровня.
+/// в <c>addons</c> попадает папка-контейнер, а внутри неё ещё несколько аддонов.
 /// </para>
 /// </remarks>
 public static class GameSearchPaths
 {
     private const string GarrysModFolder = "garrysmod";
+    private const string AddonsFolder = "addons";
 
     /// <summary>Идентификатор Garry's Mod в мастерской Steam.</summary>
     private const string WorkshopAppId = "4000";
@@ -38,36 +45,20 @@ public static class GameSearchPaths
     /// <summary>Насколько глубоко заглядывать внутрь аддона в поисках каталогов ассетов.</summary>
     private const int MaxAddonDepth = 6;
 
+    /// <summary>Строит корни поиска без пояснений.</summary>
+    public static IReadOnlyList<GameSearchPath> FromInstallRoot(string path, IEnumerable<string>? extraFolders = null)
+        => Discover(path, extraFolders).Paths;
+
     /// <summary>
-    /// Строит корни поиска. Принимает как папку Garry's Mod (<c>…/GarrysMod</c>),
-    /// так и папку мода (<c>…/GarrysMod/garrysmod</c>).
+    /// Строит корни поиска и поясняет, что было проверено.
     /// </summary>
-    public static IReadOnlyList<GameSearchPath> FromInstallRoot(string path)
+    /// <param name="path">Что выбрал пользователь: корень установки, папка мода, папка аддонов
+    /// или произвольная папка с контентом.</param>
+    /// <param name="extraFolders">Папки, указанные вручную; проверяются в первую очередь.</param>
+    public static SearchPathDiscovery Discover(string path, IEnumerable<string>? extraFolders = null)
     {
         var result = new List<GameSearchPath>();
-
-        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
-        {
-            return result;
-        }
-
-        var trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-
-        var installRoot = Path.GetFileName(trimmed).Equals(GarrysModFolder, StringComparison.OrdinalIgnoreCase)
-            ? Path.GetDirectoryName(trimmed)
-            : trimmed;
-
-        if (string.IsNullOrEmpty(installRoot) || !Directory.Exists(installRoot))
-        {
-            return result;
-        }
-
-        var modFolder = Path.Combine(installRoot, GarrysModFolder);
-        if (!Directory.Exists(modFolder))
-        {
-            return result;
-        }
-
+        var notes = new List<string>();
         var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         void Add(string? root, string label, bool isStock)
@@ -91,65 +82,165 @@ public static class GameSearchPaths
             }
         }
 
-        // 1. Распакованные аддоны: ищем корни ассетов рекурсивно.
-        var addonsFolder = Path.Combine(modFolder, "addons");
-        if (Directory.Exists(addonsFolder))
+        // 0. Папки, указанные вручную: они важнее всего, потому что пользователь знает, где контент.
+        foreach (var extra in extraFolders ?? [])
         {
-            foreach (var addon in SafeDirectories(addonsFolder))
+            if (string.IsNullOrWhiteSpace(extra))
+            {
+                continue;
+            }
+
+            if (!Directory.Exists(extra))
+            {
+                notes.Add($"Указанная папка не найдена: {extra}");
+                continue;
+            }
+
+            var roots = DiscoverAssetRoots(extra).ToList();
+
+            if (roots.Count == 0)
+            {
+                // В папке нет стандартных каталогов ассетов, но файлы могут лежать и без них:
+                // индексируем папку целиком, поиск по имени всё равно найдёт нужное.
+                Add(extra, $"вручную: {Path.GetFileName(extra)}", isStock: false);
+                continue;
+            }
+
+            foreach (var root in roots)
+            {
+                Add(root, root.Equals(extra, StringComparison.OrdinalIgnoreCase)
+                    ? $"вручную: {Path.GetFileName(root)}"
+                    : $"вручную: {Path.GetFileName(extra)}/{Path.GetRelativePath(extra, root).Replace('\\', '/')}",
+                    isStock: false);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+        {
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                notes.Add($"Папка не найдена: {path}");
+            }
+
+            return new SearchPathDiscovery(result, notes);
+        }
+
+        var trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var (installRoot, modFolder, addonsFolder) = ResolveLayout(trimmed);
+
+        // 1. Распакованные аддоны.
+        var addonCount = 0;
+        var checkedAddonsPaths = new List<string>();
+
+        foreach (var candidate in Candidates(addonsFolder, modFolder, installRoot))
+        {
+            checkedAddonsPaths.Add(candidate);
+
+            if (!Directory.Exists(candidate))
+            {
+                continue;
+            }
+
+            foreach (var addon in SafeDirectories(candidate))
             {
                 var name = Path.GetFileName(addon);
 
                 foreach (var root in DiscoverAssetRoots(addon))
                 {
-                    Add(root, root.Equals(addon, StringComparison.OrdinalIgnoreCase)
+                    var label = root.Equals(addon, StringComparison.OrdinalIgnoreCase)
                         ? $"addon: {name}"
-                        : $"addon: {name}/{Path.GetRelativePath(addon, root).Replace('\\', '/')}", isStock: false);
+                        : $"addon: {name}/{Path.GetRelativePath(addon, root).Replace('\\', '/')}";
+
+                    var before = result.Count;
+                    Add(root, label, isStock: false);
+
+                    if (result.Count > before)
+                    {
+                        addonCount++;
+                    }
                 }
             }
 
-            // Архивы GMA прямо в addons и внутри подпапок.
-            foreach (var gma in GmaArchive.FindArchives(addonsFolder, maxDepth: 2))
+            foreach (var gma in GmaArchive.FindArchives(candidate, maxDepth: 2))
             {
+                var before = result.Count;
                 Add(gma, $"GMA: {Path.GetFileName(gma)}", isStock: false);
-            }
-        }
 
-        // 2. Подписки мастерской: steamapps/workshop/content/4000.
-        foreach (var workshopRoot in FindWorkshopFolders(installRoot))
-        {
-            if (File.Exists(workshopRoot))
-            {
-                Add(workshopRoot, $"Workshop: {Path.GetFileName(workshopRoot)}", isStock: false);
-                continue;
-            }
-
-            foreach (var addon in SafeDirectories(workshopRoot))
-            {
-                var name = Path.GetFileName(addon);
-
-                foreach (var root in DiscoverAssetRoots(addon, maxDepth: 3))
+                if (result.Count > before)
                 {
-                    Add(root, root.Equals(addon, StringComparison.OrdinalIgnoreCase)
-                        ? $"Workshop: {name}"
-                        : $"Workshop: {name}/{Path.GetRelativePath(addon, root).Replace('\\', '/')}", isStock: false);
+                    addonCount++;
                 }
             }
+        }
 
-            foreach (var gma in GmaArchive.FindArchives(workshopRoot, maxDepth: 2))
+        notes.Add(addonCount > 0
+            ? $"Аддоны: найдено мест с контентом — {addonCount}."
+            : $"Аддоны не найдены. Проверены пути: {string.Join(", ", checkedAddonsPaths)}");
+
+        // 2. Папка, которую выбрал пользователь.
+        if (modFolder is null)
+        {
+            // Это не установка игры, а произвольная папка с контентом: берём её целиком.
+            // Файлы могут лежать без каталогов materials/models, поэтому ищем в том числе по имени.
+            Add(trimmed, $"выбранная папка: {Path.GetFileName(trimmed)}", isStock: false);
+        }
+        else if (DiscoverAssetRoots(trimmed, maxDepth: 2).Any(r => r.Equals(trimmed, StringComparison.OrdinalIgnoreCase)))
+        {
+            Add(trimmed, $"выбранная папка: {Path.GetFileName(trimmed)}", isStock: false);
+        }
+
+        // 3. Подписки мастерской.
+        if (installRoot is not null)
+        {
+            foreach (var workshopRoot in FindWorkshopFolders(installRoot))
             {
-                Add(gma, $"Workshop GMA: {Path.GetFileName(gma)}", isStock: false);
+                var workshopCount = 0;
+
+                foreach (var addon in SafeDirectories(workshopRoot))
+                {
+                    var name = Path.GetFileName(addon);
+
+                    foreach (var root in DiscoverAssetRoots(addon, maxDepth: 3))
+                    {
+                        var before = result.Count;
+                        Add(root, $"Workshop: {name}", isStock: false);
+
+                        if (result.Count > before)
+                        {
+                            workshopCount++;
+                        }
+                    }
+                }
+
+                foreach (var gma in GmaArchive.FindArchives(workshopRoot, maxDepth: 2))
+                {
+                    var before = result.Count;
+                    Add(gma, $"Workshop GMA: {Path.GetFileName(gma)}", isStock: false);
+
+                    if (result.Count > before)
+                    {
+                        workshopCount++;
+                    }
+                }
+
+                notes.Add(workshopCount > 0
+                    ? $"Мастерская: найдено аддонов — {workshopCount}."
+                    : $"Мастерская найдена, но контента в ней нет: {workshopRoot}");
             }
         }
 
-        // 3. Кэш мастерской: старые сборки держат скачанные аддоны здесь.
-        var cacheFolder = Path.Combine(modFolder, "cache", "workshop");
-        foreach (var gma in GmaArchive.FindArchives(cacheFolder, maxDepth: 2))
+        // 4. Кэш мастерской.
+        if (modFolder is not null)
         {
-            Add(gma, $"Кэш мастерской: {Path.GetFileName(gma)}", isStock: false);
+            foreach (var gma in GmaArchive.FindArchives(Path.Combine(modFolder, "cache", "workshop"), maxDepth: 2))
+            {
+                Add(gma, $"Кэш мастерской: {Path.GetFileName(gma)}", isStock: false);
+            }
         }
 
-        // 4. Дополнительные точки монтирования из cfg/mount.cfg.
+        // 5. Точки монтирования из mount.cfg.
         var mountedGames = new HashSet<string>(MountedGames, StringComparer.OrdinalIgnoreCase);
+        var mountCount = 0;
 
         foreach (var config in FindMountConfigs(installRoot, modFolder))
         {
@@ -157,24 +248,102 @@ public static class GameSearchPaths
             {
                 var resolved = Path.IsPathRooted(mountPath)
                     ? mountPath
-                    : Path.Combine(installRoot, mountPath);
+                    : Path.Combine(installRoot ?? modFolder ?? ".", mountPath);
 
                 // Смонтированная игра есть у любого, у кого она куплена; своя папка — нет.
                 var isStock = mountedGames.Contains(name) || mountedGames.Contains(Path.GetFileName(resolved));
+
+                var before = result.Count;
                 Add(resolved, $"mount.cfg: {name}", isStock);
-                mountedGames.Add(name);
+
+                if (result.Count > before)
+                {
+                    mountCount++;
+                    mountedGames.Add(name);
+                }
+                else
+                {
+                    notes.Add($"mount.cfg: путь не найден — {name} → {resolved}");
+                }
             }
         }
 
-        // 5. Базовая игра.
-        Add(modFolder, GarrysModFolder, isStock: true);
+        if (mountCount == 0)
+        {
+            notes.Add("mount.cfg: точек монтирования не найдено.");
+        }
+
+        // 6. Базовая игра.
+        if (modFolder is not null)
+        {
+            Add(modFolder, GarrysModFolder, isStock: true);
+        }
+        else
+        {
+            notes.Add($"Папка {GarrysModFolder} не найдена в «{trimmed}». Укажите папку Garry's Mod "
+                      + "или добавьте папку с аддонами вручную.");
+        }
 
         foreach (var game in mountedGames)
         {
-            Add(Path.Combine(installRoot, game), game, isStock: true);
+            Add(Path.Combine(installRoot ?? trimmed, game), game, isStock: true);
         }
 
-        return result;
+        notes.Add($"Всего мест поиска: {result.Count}.");
+
+        return new SearchPathDiscovery(result, notes);
+    }
+
+    /// <summary>
+    /// Определяет, что именно выбрал пользователь, и куда смотреть.
+    /// </summary>
+    /// <returns>Корень установки, папка мода и папка аддонов — что удалось определить.</returns>
+    private static (string? InstallRoot, string? ModFolder, string? AddonsFolder) ResolveLayout(string selected)
+    {
+        var name = Path.GetFileName(selected);
+
+        // Указали папку аддонов напрямую: …/garrysmod/addons.
+        if (name.Equals(AddonsFolder, StringComparison.OrdinalIgnoreCase))
+        {
+            var mod = Path.GetDirectoryName(selected);
+            return (mod is null ? null : Path.GetDirectoryName(mod), mod, selected);
+        }
+
+        // Указали папку мода: …/garrysmod.
+        if (name.Equals(GarrysModFolder, StringComparison.OrdinalIgnoreCase))
+        {
+            return (Path.GetDirectoryName(selected), selected, Path.Combine(selected, AddonsFolder));
+        }
+
+        // Указали корень установки: …/GarrysMod.
+        var modFolder = Path.Combine(selected, GarrysModFolder);
+
+        if (Directory.Exists(modFolder))
+        {
+            return (selected, modFolder, Path.Combine(modFolder, AddonsFolder));
+        }
+
+        // Что-то другое: считаем это возможным корнем контента.
+        return (selected, null, null);
+    }
+
+    /// <summary>Возможные места, где лежит папка addons.</summary>
+    private static IEnumerable<string> Candidates(string? addonsFolder, string? modFolder, string? installRoot)
+    {
+        if (addonsFolder is not null)
+        {
+            yield return addonsFolder;
+        }
+
+        if (modFolder is not null)
+        {
+            yield return Path.Combine(modFolder, AddonsFolder);
+        }
+
+        if (installRoot is not null)
+        {
+            yield return Path.Combine(installRoot, AddonsFolder);
+        }
     }
 
     /// <summary>Находит папки, внутри которых лежат каталоги ассетов.</summary>
@@ -261,20 +430,22 @@ public static class GameSearchPaths
     }
 
     /// <summary>Ищет файлы mount.cfg в моде и в корне установки.</summary>
-    private static IEnumerable<string> FindMountConfigs(string installRoot, string modFolder)
+    private static IEnumerable<string> FindMountConfigs(string? installRoot, string? modFolder)
     {
-        foreach (var candidate in new[]
+        var candidates = new List<string>();
+
+        if (modFolder is not null)
         {
-            Path.Combine(modFolder, "cfg", "mount.cfg"),
-            Path.Combine(installRoot, "cfg", "mount.cfg"),
-            Path.Combine(installRoot, GarrysModFolder, "cfg", "mount.cfg"),
-        })
-        {
-            if (File.Exists(candidate))
-            {
-                yield return candidate;
-            }
+            candidates.Add(Path.Combine(modFolder, "cfg", "mount.cfg"));
         }
+
+        if (installRoot is not null)
+        {
+            candidates.Add(Path.Combine(installRoot, "cfg", "mount.cfg"));
+            candidates.Add(Path.Combine(installRoot, GarrysModFolder, "cfg", "mount.cfg"));
+        }
+
+        return candidates.Where(File.Exists);
     }
 
     /// <summary>
@@ -314,7 +485,7 @@ public static class GameSearchPaths
                 }
             }
         }
-        catch (Exception ex) when (ex is ValveKeyValue.KeyValueException or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is KeyValueException or IOException or UnauthorizedAccessException)
         {
             // Битый mount.cfg не должен мешать поиску: остальные корни всё равно проверяются.
         }

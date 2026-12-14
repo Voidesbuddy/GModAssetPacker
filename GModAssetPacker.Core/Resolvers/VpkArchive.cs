@@ -249,6 +249,15 @@ public sealed class VpkArchive : IAssetArchive
     /// <summary>Открывает файл как поток только для чтения.</summary>
     public Stream OpenRead(string logicalPath) => new MemoryStream(ReadAllBytes(logicalPath), writable: false);
 
+    /// <inheritdoc />
+    public IEnumerable<ArchiveEntry> EnumerateEntries()
+    {
+        foreach (var (path, entry) in _entries)
+        {
+            yield return new ArchiveEntry(path, entry.Size);
+        }
+    }
+
     /// <summary>Разбирает дерево. Формат: записи фиксированного заголовка + строки + preload.</summary>
     private static Dictionary<string, VpkEntry> ParseTree(byte[] tree)
     {

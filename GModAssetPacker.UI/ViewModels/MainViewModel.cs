@@ -143,6 +143,25 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private bool _includeSounds = true;
 
+    /// <summary>
+    /// Искать файлы по имени, когда точный путь из карты не совпал.
+    /// </summary>
+    /// <remarks>
+    /// Работает как поиск в проводнике: если аддон распакован с другой структурой каталогов,
+    /// файл всё равно найдётся по имени. Стоит это лишнего прохода по контенту при сканировании,
+    /// поэтому переключатель вынесен в интерфейс.
+    /// </remarks>
+    [ObservableProperty]
+    private bool _searchByName = true;
+
+    /// <summary>Папки, указанные вручную: проверяются в первую очередь.</summary>
+    public ObservableCollection<string> ExtraFolders { get; } = [];
+
+    /// <summary>Выделенная дополнительная папка.</summary>
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(RemoveExtraFolderCommand))]
+    private string? _selectedExtraFolder;
+
     /// <summary>Открыть проводник после успешной упаковки.</summary>
     [ObservableProperty]
     private bool _revealOutputWhenDone = true;
@@ -276,6 +295,43 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// <summary>Показать папку результата в проводнике.</summary>
     [RelayCommand(CanExecute = nameof(HasOutputPath))]
     private void RevealOutput() => _shell.RevealInExplorer(OutputPath);
+
+    /// <summary>Добавить папку с контентом, если автоматический поиск её не находит.</summary>
+    [RelayCommand]
+    private void AddExtraFolder()
+    {
+        var picked = _shell.PickFolder("Выберите папку с аддонами или контентом", GamePath);
+
+        if (picked is null)
+        {
+            return;
+        }
+
+        if (ExtraFolders.Contains(picked, StringComparer.OrdinalIgnoreCase))
+        {
+            StatusText = "Эта папка уже добавлена.";
+            return;
+        }
+
+        ExtraFolders.Add(picked);
+        StatusText = $"Добавлена папка: {picked}";
+    }
+
+    /// <summary>Убрать папку из списка дополнительных.</summary>
+    [RelayCommand(CanExecute = nameof(CanRemoveExtraFolder))]
+    private void RemoveExtraFolder()
+    {
+        if (SelectedExtraFolder is null)
+        {
+            return;
+        }
+
+        var removed = SelectedExtraFolder;
+        ExtraFolders.Remove(removed);
+        StatusText = $"Убрана папка: {removed}";
+    }
+
+    private bool CanRemoveExtraFolder() => SelectedExtraFolder is not null;
 
     //  ===========================  Команды: работа  ===========================
 
@@ -462,28 +518,57 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// <summary>Второй проход: поиск файлов и раскрытие зависимостей материалов.</summary>
     private async Task ResolveAssetsAsync(IProgress<ScanProgress> progress, CancellationToken token)
     {
-        var searchPaths = GameSearchPaths.FromInstallRoot(GamePath);
+        var discovery = GameSearchPaths.Discover(GamePath, ExtraFolders);
+        var searchPaths = discovery.Paths;
+
         if (searchPaths.Count == 0)
         {
             Warnings.Add($"В «{GamePath}» не найдена папка garrysmod — поиск файлов пропущен.");
             OnPropertyChanged(nameof(HasWarnings));
+
+            SearchSources.Clear();
+            foreach (var note in discovery.Notes)
+            {
+                SearchSources.Add(note);
+            }
+
+            OnPropertyChanged(nameof(HasSearchSources));
+            OnPropertyChanged(nameof(SearchSourcesSummary));
             return;
         }
 
         ResetResolver();
 
         // Открытие оглавлений архивов — дисковые операции, поэтому на пуле потоков.
-        _resolver = await Task.Run(() => new GamePathResolver(searchPaths), token).ConfigureAwait(true);
+        _resolver = await Task.Run(() => new GamePathResolver(searchPaths, SearchByName), token).ConfigureAwait(true);
 
         // Показываем, куда программа смотрела: без этого непонятно, почему ассеты «не найдены».
         SearchSources.Clear();
+
         foreach (var source in _resolver.DescribeSources())
         {
             SearchSources.Add(source);
         }
 
+        foreach (var note in discovery.Notes)
+        {
+            SearchSources.Add(note);
+        }
+
         OnPropertyChanged(nameof(HasSearchSources));
         OnPropertyChanged(nameof(SearchSourcesSummary));
+
+        // Индекс по именам строится один раз и заметно ускоряет запасной поиск.
+        if (SearchByName)
+        {
+            await Task.Run(() => _resolver.BuildIndex(progress, token), token).ConfigureAwait(true);
+
+            if (_resolver.IndexedFileCount > 0)
+            {
+                SearchSources.Add($"Индекс имён: {_resolver.IndexedFileCount} файлов.");
+                OnPropertyChanged(nameof(SearchSourcesSummary));
+            }
+        }
 
         var service = new AssetResolutionService(_resolver);
         var summary = await service.ResolveAsync(Assets, progress, token).ConfigureAwait(true);
@@ -500,6 +585,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         StatusText = $"Найдено: {summary.Resolved}, стандартных: {summary.Stock}, отсутствуют: {summary.Missing}"
                      + $"; мест поиска: {_resolver.RootCount}, архивов: {_resolver.ArchiveCount}."
                      + $" К упаковке: {PackableCount}.";
+
+        if (summary.NameMatched > 0)
+        {
+            StatusText += $" По имени найдено: {summary.NameMatched} — раскладка папок отличалась от путей в карте.";
+        }
 
         OnPropertyChanged(nameof(PackableCount));
         PackCommand.NotifyCanExecuteChanged();

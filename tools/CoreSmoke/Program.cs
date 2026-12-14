@@ -49,6 +49,10 @@ try
     await AddonDiscoveryAsync();
 
     Console.WriteLine();
+    Console.WriteLine("=== 5c. Поиск по имени файла ===");
+    await NameSearchAsync();
+
+    Console.WriteLine();
     Console.WriteLine("=== 6. Фильтры ===");
     Filters();
 
@@ -778,6 +782,81 @@ async Task AddonDiscoveryAsync()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, content);
+    }
+}
+
+/// <summary>
+/// Проверяет поиск по имени: файлы лежат с другой структурой каталогов, чем пути в карте,
+/// и находятся так же, как нашёл бы их поиск в проводнике.
+/// </summary>
+async Task NameSearchAsync()
+{
+    var content = Path.Combine(root, "name-search");
+
+    // Раскладка намеренно «неправильная»: без каталога materials, с лишним уровнем, с чужим префиксом.
+    Write(Path.Combine(content, "weird", "wall_brick.vmt"), "VertexLitGeneric {}");
+    Write(Path.Combine(content, "pack", "inner", "materials", "props_c17", "canister01a.mdl"), "MDL");
+    Write(Path.Combine(content, "flat", "loop_hum.wav"), "RIFF");
+    Write(Path.Combine(content, "another", "materials", "wall_brick.vmt"), "VertexLitGeneric { \"other\" }");
+
+    var paths = GameSearchPaths.FromInstallRoot(content);
+    Check(paths.Count > 0, $"корни поиска найдены: {paths.Count}");
+
+    using var resolver = new GamePathResolver(paths, searchByName: true);
+
+    // 1. Точный путь не совпадает, но имя файла уникально.
+    var mdl = resolver.Resolve("models/props_c17/canister01a.mdl");
+    Check(mdl is not null, "модель найдена по имени при другой раскладке");
+    Check(mdl?.MatchNote is not null, $"модель помечена как найденная неточно: «{mdl?.MatchNote}»");
+    Check(mdl?.ActualPath?.EndsWith("props_c17/canister01a.mdl", StringComparison.Ordinal) == true,
+        $"указан настоящий путь: {mdl?.ActualPath}");
+
+    // 2. Карта просит materials/..., файл вообще без этого каталога.
+    var material = resolver.Resolve("materials/brick/wall_brick.vmt");
+    Check(material is not null, "материал найден по имени");
+    Check(material?.MatchNote is not null, $"пометка о неточном совпадении: «{material?.MatchNote}»");
+
+    // 3. Звук без совпадающих каталогов.
+    var sound = resolver.Resolve("sound/mymap/loop_hum.wav");
+    Check(sound is not null, "звук найден по имени");
+    Check(sound?.ActualPath?.EndsWith("loop_hum.wav", StringComparison.Ordinal) == true, "указан путь к звуку");
+
+    // 4. Точный путь по-прежнему в приоритете: тот же файл лежит в двух местах.
+    var exact = resolver.Resolve("another/materials/wall_brick.vmt");
+    Check(exact is not null && exact.MatchNote is null, "точный путь не помечается как неточный");
+
+    // 5. Индекс строится и содержит файлы.
+    var index = resolver.IndexedFileCount;
+    Check(index >= 4, $"в индексе файлов: {index}");
+
+    // 6. Поиск можно отключить: тогда находится только точный путь.
+    using var strict = new GamePathResolver(paths, searchByName: false);
+    Check(strict.Resolve("another/materials/wall_brick.vmt") is not null, "без поиска по имени точный путь работает");
+    Check(strict.Resolve("models/props_c17/canister01a.mdl") is null, "без поиска по имени неточный путь не находится");
+
+    // 7. Полный проход: карта ссылается так, как ссылается настоящая, а файлы лежат иначе.
+    var assets = new List<AssetItem>
+    {
+        new() { LogicalPath = "materials/brick/wall_brick.vmt", Type = AssetType.Material },
+        new() { LogicalPath = "models/props_c17/canister01a.mdl", Type = AssetType.Model },
+        new() { LogicalPath = "sound/mymap/loop_hum.wav", Type = AssetType.Sound },
+        new() { LogicalPath = "materials/nothing/absent.vmt", Type = AssetType.Material },
+    };
+
+    var summary = await new AssetResolutionService(new GamePathResolver(paths, searchByName: true)).ResolveAsync(assets);
+
+    Console.WriteLine($"   найдено: {summary.Resolved}, по имени: {summary.NameMatched}, отсутствуют: {summary.Missing}");
+
+    Equal(3, summary.Resolved, "найдены все три существующих файла");
+    Equal(3, summary.NameMatched, "все три найдены по имени");
+    Equal(1, summary.Missing, "отсутствующий файл не выдуман");
+    Check(assets[0].SourceText.Contains("найден", StringComparison.Ordinal),
+        $"в колонке «Источник» видно, как найден файл: «{assets[0].SourceText}»");
+
+    void Write(string path, string text)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, text);
     }
 }
 

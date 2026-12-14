@@ -17,6 +17,9 @@ public interface IAssetArchive : IDisposable
 
     /// <summary>Открывает файл для чтения.</summary>
     Stream OpenRead(string logicalPath);
+
+    /// <summary>Перечисляет все записи архива.</summary>
+    IEnumerable<ArchiveEntry> EnumerateEntries();
 }
 
 /// <summary>

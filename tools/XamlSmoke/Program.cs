@@ -96,10 +96,11 @@ var thread = new Thread(() =>
         var listView = FindAll<ListView>(host).Single();
         var gridViewHeaders = FindAll<GridViewColumnHeader>(host).ToList();
 
-        Check(buttons.Count >= 13, $"кнопок в дереве: {buttons.Count}");
+        Check(buttons.Count >= 15, $"кнопок в дереве: {buttons.Count}");
         Check(textBoxes.Count == 3, $"полей ввода: {textBoxes.Count} (источник, игра, результат)");
-        Check(checkBoxes.Count == 5, $"флажков: {checkBoxes.Count}");
+        Check(checkBoxes.Count == 6, $"флажков: {checkBoxes.Count} (пять фильтров и поиск по имени)");
         Check(radioButtons.Count == 2, $"переключателей: {radioButtons.Count}");
+        Check(FindAll<ListBox>(host).Any(), "список своих папок с аддонами присутствует");
         Check(listView.View is GridView, "список построен на GridView");
         Check(gridViewHeaders.Count >= 5, $"колонок в шапке таблицы: {gridViewHeaders.Count}");
 

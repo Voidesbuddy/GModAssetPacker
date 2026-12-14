@@ -304,9 +304,9 @@
                                             <TextBlock FontFamily="Consolas, Cascadia Mono, Courier New"
                                                        FontSize="11.5"
                                                        Foreground="{StaticResource TextDisabledBrush}"
-                                                       Text="{Binding OriginText}"
+                                                       Text="{Binding SourceText}"
                                                        TextTrimming="CharacterEllipsis"
-                                                       ToolTip="{Binding LogicalPath}" />
+                                                       ToolTip="{Binding ActualPath}" />
                                         </DataTemplate>
                                     </GridViewColumn.CellTemplate>
                                 </GridViewColumn>
@@ -427,6 +427,45 @@
                             <CheckBox Content="Материалы и текстуры" IsChecked="{Binding IncludeMaterials}" />
                             <CheckBox Content="Модели" IsChecked="{Binding IncludeModels}" />
                             <CheckBox Content="Звуки" IsChecked="{Binding IncludeSounds}" />
+
+                            <Separator />
+
+                            <CheckBox Content="Искать по имени файла"
+                                      IsChecked="{Binding SearchByName}"
+                                      ToolTip="Если аддон распакован с другой структурой папок, файл всё равно найдётся по имени — как поиск в проводнике" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource SectionTitleTextStyle}" Text="СВОИ ПАПКИ С АДДОНАМИ" />
+
+                            <TextBlock Margin="0,0,0,8"
+                                       Style="{StaticResource CaptionTextStyle}"
+                                       Text="Если автоматический поиск не нашёл контент, добавьте папки вручную. Они проверяются первыми." />
+
+                            <ListBox ItemsSource="{Binding ExtraFolders}"
+                                     SelectedItem="{Binding SelectedExtraFolder}"
+                                     MaxHeight="110">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <TextBlock FontFamily="Consolas, Cascadia Mono, Courier New"
+                                                   FontSize="11"
+                                                   Text="{Binding}"
+                                                   TextWrapping="Wrap" />
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+
+                            <StackPanel Margin="0,8,0,0" Orientation="Horizontal">
+                                <Button Margin="0,0,8,0"
+                                        Command="{Binding AddExtraFolderCommand}"
+                                        Content="Добавить папку" />
+                                <Button Command="{Binding RemoveExtraFolderCommand}"
+                                        Content="Убрать"
+                                        MinWidth="0"
+                                        Style="{StaticResource GhostButtonStyle}" />
+                            </StackPanel>
                         </StackPanel>
                     </Border>
 

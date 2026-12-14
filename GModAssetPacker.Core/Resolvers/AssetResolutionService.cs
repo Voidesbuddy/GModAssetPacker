@@ -9,7 +9,15 @@ namespace GModAssetPacker.Core.Resolvers;
 /// <param name="Stock">Найдено в стандартном контенте игры — упаковывать не нужно.</param>
 /// <param name="Missing">Не найдено нигде.</param>
 /// <param name="Dependencies">Ассеты, добавленные как зависимости материалов (текстуры, base-материалы).</param>
-public readonly record struct ResolutionSummary(int Resolved, int Stock, int Missing, IReadOnlyList<AssetItem> Dependencies)
+/// <param name="NameMatched">
+/// Сколько файлов нашлось по имени, а не по точному пути из карты: раскладка папок отличалась.
+/// </param>
+public readonly record struct ResolutionSummary(
+    int Resolved,
+    int Stock,
+    int Missing,
+    IReadOnlyList<AssetItem> Dependencies,
+    int NameMatched = 0)
 {
     /// <summary>Всего обработано.</summary>
     public int Total => Resolved + Stock + Missing;
@@ -50,6 +58,7 @@ public sealed class AssetResolutionService(IGamePathResolver resolver, bool reso
         var resolved = 0;
         var stock = 0;
         var missing = 0;
+        var nameMatched = 0;
         var processed = 0;
         var total = queue.Count;
 
@@ -75,6 +84,13 @@ public sealed class AssetResolutionService(IGamePathResolver resolver, bool reso
                 asset.SourceFile = match.PhysicalPath;
                 asset.SizeBytes = match.Size;
                 asset.Container = match.Container;
+                asset.MatchNote = match.MatchNote;
+                asset.ActualPath = match.ActualPath;
+
+                if (match.MatchNote is not null)
+                {
+                    nameMatched++;
+                }
 
                 if (match.IsStock)
                 {
@@ -117,7 +133,7 @@ public sealed class AssetResolutionService(IGamePathResolver resolver, bool reso
             }
         }
 
-        return new ResolutionSummary(resolved, stock, missing, dependencies);
+        return new ResolutionSummary(resolved, stock, missing, dependencies, nameMatched);
     }
 
     /// <summary>Читает зависимости найденного материала.</summary>
