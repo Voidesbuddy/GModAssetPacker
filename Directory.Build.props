@@ -13,7 +13,7 @@
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
 
     <!-- Метаданные сборки -->
-    <Version>0.7.1</Version>
+    <Version>0.8.0</Version>
     <Product>GMod Asset Packer</Product>
     <Company>GModAssetPacker</Company>
     <NeutralLanguage>ru</NeutralLanguage>

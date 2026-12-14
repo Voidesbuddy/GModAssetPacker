@@ -161,51 +161,5 @@ public static class AppLog
 
     /// <summary>Выбирает папку для журнала: сначала рядом с программой, затем в профиле пользователя.</summary>
     private static string ResolveDirectory(string? requested)
-    {
-        if (!string.IsNullOrWhiteSpace(requested))
-        {
-            return requested;
-        }
-
-        var appDirectory = Path.GetDirectoryName(Environment.ProcessPath);
-
-        if (string.IsNullOrEmpty(appDirectory))
-        {
-            appDirectory = AppContext.BaseDirectory;
-        }
-
-        if (IsWritable(appDirectory))
-        {
-            return Path.Combine(appDirectory, "logs");
-        }
-
-        var fallback = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "GModAssetPacker",
-            "logs");
-
-        return fallback;
-    }
-
-    private static bool IsWritable(string directory)
-    {
-        try
-        {
-            Directory.CreateDirectory(directory);
-
-            var probe = Path.Combine(directory, $".write-{Guid.NewGuid():N}");
-
-            using (var stream = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                stream.WriteByte(0);
-            }
-
-            File.Delete(probe);
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
-        {
-            return false;
-        }
-    }
+        => string.IsNullOrWhiteSpace(requested) ? AppDataFolder.Resolve("logs") : requested;
 }

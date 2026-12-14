@@ -32,8 +32,25 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private GamePathResolver? _resolver;
     private CancellationTokenSource? _cts;
     private CancellationTokenSource? _noticeCts;
+    private CancellationTokenSource? _settingsCts;
     private UpdateRelease? _pendingRelease;
+    private bool _restoringSettings;
     private bool _disposed;
+
+    /// <summary>Свойства, изменение которых нужно запомнить между запусками.</summary>
+    private static readonly HashSet<string> PersistedProperties = new(StringComparer.Ordinal)
+    {
+        nameof(SourcePath),
+        nameof(GamePath),
+        nameof(OutputPath),
+        nameof(Target),
+        nameof(ExcludeStockContent),
+        nameof(IncludeMaterials),
+        nameof(IncludeModels),
+        nameof(IncludeSounds),
+        nameof(SearchByName),
+        nameof(RevealOutputWhenDone),
+    };
 
     /// <summary>Программа готова закрыться, чтобы установщик подменил файл.</summary>
     public event EventHandler? RestartForUpdateRequested;
@@ -52,7 +69,143 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _updateInstaller = updateInstaller;
 
         Assets.CollectionChanged += OnAssetsCollectionChanged;
+        ExtraFolders.CollectionChanged += OnExtraFoldersChanged;
+
+        RestoreSettings();
     }
+
+    /// <summary>
+    /// Возвращает пути и фильтры, выбранные в прошлый раз.
+    /// </summary>
+    /// <remarks>
+    /// На время восстановления сохранение отключено: иначе каждое присвоение
+    /// запускало бы запись файла настроек.
+    /// </remarks>
+    private void RestoreSettings()
+    {
+        var settings = AppSettingsStore.Load(out var problem);
+
+        if (problem is not null)
+        {
+            AppLog.Warn($"Настройки не прочитаны: {problem}");
+        }
+
+        _restoringSettings = true;
+
+        try
+        {
+            SourcePath = settings.SourcePath;
+            GamePath = settings.GamePath;
+            OutputPath = settings.OutputPath;
+            Target = settings.Target;
+            ExcludeStockContent = settings.ExcludeStockContent;
+            IncludeMaterials = settings.IncludeMaterials;
+            IncludeModels = settings.IncludeModels;
+            IncludeSounds = settings.IncludeSounds;
+            SearchByName = settings.SearchByName;
+            RevealOutputWhenDone = settings.RevealOutputWhenDone;
+
+            ExtraFolders.Clear();
+            foreach (var folder in settings.ExtraFolders.Where(static f => !string.IsNullOrWhiteSpace(f)))
+            {
+                ExtraFolders.Add(folder);
+            }
+        }
+        finally
+        {
+            _restoringSettings = false;
+        }
+
+        AppLog.Info($"Настройки прочитаны: {AppSettingsStore.DefaultPath}");
+        AppLog.Info($"  исходник карты: {(SourcePath.Length == 0 ? "не задан" : SourcePath)}");
+        AppLog.Info($"  папка игры: {(GamePath.Length == 0 ? "не задана" : GamePath)}");
+        AppLog.Info($"  папка результата: {(OutputPath.Length == 0 ? "не задана" : OutputPath)}");
+        AppLog.Info($"  своих папок: {ExtraFolders.Count}");
+        AppLog.Info($"  способ упаковки: {Target.ToDisplayName()}");
+
+        if (SourcePath.Length > 0 || GamePath.Length > 0 || OutputPath.Length > 0)
+        {
+            StatusText = "Пути восстановлены из прошлого запуска. Нажмите «Сканировать».";
+        }
+    }
+
+    /// <summary>Собирает текущее состояние для сохранения.</summary>
+    private AppSettings CaptureSettings() => new()
+    {
+        SourcePath = SourcePath,
+        GamePath = GamePath,
+        OutputPath = OutputPath,
+        ExtraFolders = [.. ExtraFolders],
+        Target = Target,
+        ExcludeStockContent = ExcludeStockContent,
+        IncludeMaterials = IncludeMaterials,
+        IncludeModels = IncludeModels,
+        IncludeSounds = IncludeSounds,
+        SearchByName = SearchByName,
+        RevealOutputWhenDone = RevealOutputWhenDone,
+    };
+
+    /// <summary>
+    /// Сохраняет настройки с небольшой задержкой.
+    /// </summary>
+    /// <remarks>
+    /// Путь в поле ввода набирается посимвольно, поэтому запись откладывается: иначе
+    /// файл переписывался бы на каждое нажатие клавиши.
+    /// </remarks>
+    private void ScheduleSettingsSave()
+    {
+        if (_restoringSettings || _disposed)
+        {
+            return;
+        }
+
+        _settingsCts?.Cancel();
+        _settingsCts?.Dispose();
+
+        var cts = new CancellationTokenSource();
+        _settingsCts = cts;
+        var snapshot = CaptureSettings();
+
+        _ = Task.Run(
+            async () =>
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(1), cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                if (AppSettingsStore.Save(snapshot, out var problem))
+                {
+                    AppLog.Detail($"Настройки сохранены: {AppSettingsStore.DefaultPath}");
+                }
+                else
+                {
+                    AppLog.Warn($"Настройки не сохранены: {problem}");
+                }
+            },
+            cts.Token);
+    }
+
+    /// <summary>Сохраняет настройки немедленно, не дожидаясь задержки.</summary>
+    private void SaveSettingsNow()
+    {
+        _settingsCts?.Cancel();
+
+        if (AppSettingsStore.Save(CaptureSettings(), out var problem))
+        {
+            AppLog.Info($"Настройки сохранены при выходе: {AppSettingsStore.DefaultPath}");
+        }
+        else
+        {
+            AppLog.Warn($"Настройки не сохранены: {problem}");
+        }
+    }
+
+    private void OnExtraFoldersChanged(object? sender, NotifyCollectionChangedEventArgs e) => ScheduleSettingsSave();
 
     /// <summary>Проверяльщик обновлений, которым пользуется окно.</summary>
     private static GitHubUpdateChecker CreateDefaultUpdateChecker()
@@ -872,6 +1025,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(PackableCount));
             PackCommand.NotifyCanExecuteChanged();
         }
+
+        // Пути и фильтры запоминаем, чтобы не выбирать их заново при следующем запуске.
+        if (e.PropertyName is not null && PersistedProperties.Contains(e.PropertyName))
+        {
+            ScheduleSettingsSave();
+        }
     }
 
     //  ===========================  Обновления  ===========================
@@ -1193,7 +1352,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         _disposed = true;
         Assets.CollectionChanged -= OnAssetsCollectionChanged;
+        ExtraFolders.CollectionChanged -= OnExtraFoldersChanged;
         _cts?.Dispose();
+
+        // Настройки сохраняем на выходе: отложенная запись могла ещё не сработать.
+        SaveSettingsNow();
+        _settingsCts?.Dispose();
+        _settingsCts = null;
 
         _noticeCts?.Cancel();
         _noticeCts?.Dispose();

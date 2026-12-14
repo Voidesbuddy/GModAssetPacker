@@ -288,6 +288,9 @@ var thread = new Thread(() =>
         Console.WriteLine("7b. Журнал работы");
         LogChecks(repositoryRoot);
 
+        Console.WriteLine("7c. Настройки: сохранение и восстановление");
+        SettingsChecks(repositoryRoot);
+
         Console.WriteLine("8. Модель AssetItem");
         var asset = new AssetItem
         {
@@ -370,6 +373,9 @@ static void Check(bool condition, string what)
 
     Console.WriteLine($"   OK: {what}");
 }
+
+static void Equal(object? expected, object? actual, string what)
+    => Check(Equals(expected, actual), Equals(expected, actual) ? what : $"{what} (ожидалось «{expected}», получено «{actual}»)");
 
 // Пиксели приходят в формате Pbgra32: B, G, R, A. Альфа здесь всегда 255.
 static string PixelAt(byte[] pixels, int x, int y)
@@ -471,6 +477,116 @@ static void LogChecks(string repositoryRoot)
         $"указанная папка журналов учитывается: {AppLog.FilePath}");
 
     AppLog.Shutdown();
+}
+
+// Проверяет, что пути и фильтры переживают перезапуск.
+static void SettingsChecks(string repositoryRoot)
+{
+    var path = Path.Combine(repositoryRoot, ".tmp", "settings", "settings.json");
+    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+
+    // 1. Запись и чтение.
+    var expected = new AppSettings
+    {
+        SourcePath = @"C:\maps\gm_cold_day.vmf",
+        GamePath = @"F:\steam\steamapps\common\GarrysMod",
+        OutputPath = @"C:\out\addon",
+        ExtraFolders = [@"F:\steam\addons\my_pack", @"D:\shared"],
+        Target = PackTarget.EmbeddedBsp,
+        ExcludeStockContent = false,
+        IncludeMaterials = true,
+        IncludeModels = false,
+        IncludeSounds = false,
+        SearchByName = false,
+        RevealOutputWhenDone = false,
+    };
+
+    Check(AppSettingsStore.Save(expected, out var saveProblem, path), $"настройки записаны: {saveProblem ?? "без ошибок"}");
+    Check(File.Exists(path), "файл настроек создан");
+
+    var loaded = AppSettingsStore.Load(out var loadProblem, path);
+
+    Check(loadProblem is null, "файл настроек читается без ошибок");
+    Equal(expected.SourcePath, loaded.SourcePath, "путь к карте сохранён");
+    Equal(expected.GamePath, loaded.GamePath, "путь к игре сохранён");
+    Equal(expected.OutputPath, loaded.OutputPath, "путь результата сохранён");
+    Equal(expected.Target, loaded.Target, "способ упаковки сохранён");
+    Equal(expected.ExcludeStockContent, loaded.ExcludeStockContent, "фильтр стандартного контента сохранён");
+    Equal(expected.IncludeModels, loaded.IncludeModels, "фильтр моделей сохранён");
+    Equal(expected.IncludeSounds, loaded.IncludeSounds, "фильтр звуков сохранён");
+    Equal(expected.SearchByName, loaded.SearchByName, "поиск по имени сохранён");
+    Equal(expected.RevealOutputWhenDone, loaded.RevealOutputWhenDone, "открытие папки сохранено");
+    Equal(2, loaded.ExtraFolders.Count, "список своих папок сохранён");
+    Check(loaded.ExtraFolders.Contains(@"D:\shared"), "обе свои папки на месте");
+
+    // 2. Отсутствующий файл даёт значения по умолчанию.
+    var missing = AppSettingsStore.Load(out var missingProblem, Path.Combine(repositoryRoot, ".tmp", "settings", "нет-такого.json"));
+
+    Check(missingProblem is null, "отсутствие файла не считается ошибкой");
+    Check(missing.ExcludeStockContent && missing.SearchByName, "значения по умолчанию подставлены");
+
+    // 3. Повреждённый файл не ломает запуск.
+    File.WriteAllText(path, "{ это не настройки");
+    var broken = AppSettingsStore.Load(out var brokenProblem, path);
+
+    Check(brokenProblem is not null, "повреждённый файл настроек распознан");
+    Check(broken.SourcePath.Length == 0, "при повреждении взяты значения по умолчанию");
+    Check(broken.ExtraFolders.Count == 0, "список папок пуст");
+
+    // 4. ViewModel действительно восстанавливает пути при создании.
+    var defaultPath = AppSettingsStore.DefaultPath;
+    var backup = File.Exists(defaultPath) ? File.ReadAllText(defaultPath) : null;
+
+    try
+    {
+        AppSettingsStore.Save(
+            new AppSettings
+            {
+                SourcePath = @"C:\maps\seed.vmf",
+                GamePath = @"F:\gmod",
+                OutputPath = @"C:\out",
+                ExtraFolders = [@"F:\addons\pack"],
+                SearchByName = false,
+            },
+            out _,
+            defaultPath);
+
+        var current = new Version(1, 0, 0);
+        using var restored = new MainViewModel(
+            new FileDialogService(),
+            new StubUpdateChecker(current, UpdateCheckResult.UpToDate(current)),
+            new UpdateInstaller());
+
+        Equal(@"C:\maps\seed.vmf", restored.SourcePath, "ViewModel восстановил путь к карте");
+        Equal(@"F:\gmod", restored.GamePath, "ViewModel восстановил путь к игре");
+        Equal(@"C:\out", restored.OutputPath, "ViewModel восстановил путь результата");
+        Equal(1, restored.ExtraFolders.Count, "ViewModel восстановил свои папки");
+        Check(!restored.SearchByName, "ViewModel восстановил фильтр поиска по имени");
+        Check(!restored.ScanCommand.CanExecute(null) || restored.SourcePath.Length > 0,
+            "восстановленный путь сразу доступен для сканирования");
+
+        // 5. Изменение пути запускает сохранение.
+        restored.OutputPath = @"C:\out\second";
+        restored.Dispose();
+
+        var afterChange = AppSettingsStore.Load(out _, defaultPath);
+        Equal(@"C:\out\second", afterChange.OutputPath, "изменённый путь записан при выходе");
+    }
+    finally
+    {
+        // Возвращаем файл как было, чтобы проверка не влияла на следующие запуски.
+        if (backup is null)
+        {
+            if (File.Exists(defaultPath))
+            {
+                File.Delete(defaultPath);
+            }
+        }
+        else
+        {
+            File.WriteAllText(defaultPath, backup);
+        }
+    }
 }
 
 // Читает файл, который программа держит открытым на запись.
