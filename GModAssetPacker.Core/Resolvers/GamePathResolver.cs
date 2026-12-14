@@ -2,13 +2,13 @@ using GModAssetPacker.Core.Filters;
 
 namespace GModAssetPacker.Core.Resolvers;
 
-/// <summary>Ищет файлы ассетов в установленной игре: сначала в папках, потом в VPK.</summary>
+/// <summary>Ищет файлы ассетов в установленной игре: сначала в папках, потом в архивах.</summary>
 public interface IGamePathResolver : IGameContentProbe
 {
     /// <summary>Корни поиска в порядке приоритета.</summary>
     IReadOnlyList<GameSearchPath> SearchPaths { get; }
 
-    /// <summary>Сколько VPK-архивов доступно.</summary>
+    /// <summary>Сколько архивов доступно (VPK и GMA).</summary>
     int ArchiveCount { get; }
 
     /// <summary>Находит ассет по пути внутри игры. <see langword="null"/> — файла нет нигде.</summary>
@@ -16,16 +16,16 @@ public interface IGamePathResolver : IGameContentProbe
 }
 
 /// <summary>
-/// Реализация поиска: обход корней в порядке приоритета, в каждом — сначала россыпь файлов, затем VPK.
+/// Реализация поиска: обход корней в порядке приоритета, в каждом — сначала россыпь файлов, затем архивы.
 /// </summary>
 /// <remarks>
 /// <para>
 /// Порядок важен: движок берёт первый найденный файл, поэтому аддоны должны идти раньше
-/// базовой игры. VPK открываются лениво — при первом обращении, иначе старт приложения
-/// на большой установке Garry's Mod занимал бы секунды.
+/// базовой игры. Архивы открываются лениво — при первом обращении, иначе старт на большой
+/// установке занимал бы секунды.
 /// </para>
 /// <para>
-/// Стандартным контентом считается файл, найденный в VPK стандартного корня: Valve поставляет
+/// Стандартным контентом считается файл, найденный в архиве стандартного корня: Valve поставляет
 /// базовые материалы и модели архивами, а всё, что лежит на диске россыпью, — это либо
 /// распакованный контент, либо то, что маппер положил сам.
 /// </para>
@@ -44,12 +44,12 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
 
         foreach (var path in searchPaths)
         {
-            if (string.IsNullOrWhiteSpace(path.Root) || !Directory.Exists(path.Root))
-            {
-                continue;
-            }
+            var exists = Directory.Exists(path.Root) || File.Exists(path.Root);
 
-            _roots.Add(new SearchRoot(path));
+            if (!string.IsNullOrWhiteSpace(path.Root) && exists)
+            {
+                _roots.Add(new SearchRoot(path));
+            }
         }
     }
 
@@ -68,7 +68,10 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
         }
     }
 
-    /// <summary>Загружает оглавления всех VPK заранее (нужно для отчёта «сколько архивов найдено»).</summary>
+    /// <summary>Сколько корней поиска реально используется.</summary>
+    public int RootCount => _roots.Count;
+
+    /// <summary>Загружает оглавления всех архивов заранее, проверяя их читаемость.</summary>
     public void PreloadArchives()
     {
         lock (_gate)
@@ -83,6 +86,31 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
         }
     }
 
+    /// <summary>
+    /// Возвращает список мест поиска для интерфейса: пользователю нужно видеть, куда программа
+    /// смотрела, когда ассеты не нашлись.
+    /// </summary>
+    public IReadOnlyList<string> DescribeSources()
+    {
+        var result = new List<string>(_roots.Count);
+
+        foreach (var root in _roots)
+        {
+            var label = root.Path.Label;
+            var archives = root.Archives.Length;
+
+            var kind = File.Exists(root.Path.Root)
+                ? "архив"
+                : archives > 0 ? $"папка + архивов: {archives}" : "папка";
+
+            var stock = root.Path.IsStock ? " · стандартный контент" : string.Empty;
+
+            result.Add($"{label} — {kind}{stock}");
+        }
+
+        return result;
+    }
+
     /// <inheritdoc />
     public ResolvedAsset? Resolve(string logicalPath)
     {
@@ -91,8 +119,6 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
             return null;
         }
 
-        // Резолвер вызывается из одного рабочего потока, поэтому блокировка нужна только
-        // для безопасной инциализации ленивых VPK (см. <see cref="PreloadArchives"/>).
         var key = logicalPath.Replace('\\', '/').TrimStart('/').ToLowerInvariant();
         return ResolveCore(key);
     }
@@ -106,6 +132,7 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
             {
                 var size = new FileInfo(loose).Length;
 
+                // Россыпь на диске — это контент, который положил пользователь, а не поставка Valve.
                 return new ResolvedAsset(
                     key,
                     loose,
@@ -117,29 +144,32 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
 
             foreach (var archive in root.Archives)
             {
-                VpkArchive vpk;
+                IAssetArchive container;
+
                 try
                 {
-                    vpk = archive.Value;
+                    container = archive.Value;
                 }
                 catch (Exception ex) when (ex is InvalidDataException or IOException)
                 {
-                    // Битый VPK не должен ронять поиск — просто пропускаем его.
+                    // Битый архив не должен ронять поиск — просто пропускаем его.
                     continue;
                 }
 
-                if (!vpk.TryGetEntry(key, out var entry))
+                if (!container.TryGetSize(key, out var size))
                 {
                     continue;
                 }
 
+                var containerLabel = $"{root.Path.Label}/{Path.GetFileName(container.FilePath)}";
+
                 return new ResolvedAsset(
                     key,
-                    vpk.FilePath,
-                    $"{root.Path.Label}/{Path.GetFileName(vpk.FilePath)}",
-                    entry.Size,
+                    container.FilePath,
+                    containerLabel,
+                    size,
                     isStock: root.Path.IsStock,
-                    () => vpk.OpenRead(key));
+                    () => container.OpenRead(key));
             }
         }
 
@@ -174,34 +204,54 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
         }
     }
 
-    /// <summary>Корень поиска вместе с лениво загружаемыми VPK.</summary>
+    /// <summary>Корень поиска: папка с архивами либо одиночный архив.</summary>
     private sealed class SearchRoot : IDisposable
     {
-        private readonly List<string> _archivePaths;
-
         public SearchRoot(GameSearchPath path)
         {
             Path = path;
 
-            // Оглавление VPK лежит в *_dir.vpk; тома pak01_000.vpk подхватываются при чтении.
-            _archivePaths = VpkArchive.FindArchives(path.Root).ToList();
-            Archives = _archivePaths.Select(static p => new Lazy<VpkArchive>(() => VpkArchive.Open(p))).ToArray();
+            if (File.Exists(path.Root))
+            {
+                var file = path.Root;
+                Archives = [new Lazy<IAssetArchive>(() => OpenArchive(file))];
+                return;
+            }
+
+            // VPK: оглавление лежит в *_dir.vpk, тома pak01_000.vpk подхватываются при чтении.
+            // GMA: архив аддона мастерской.
+            Archives = VpkArchive.FindArchives(path.Root)
+                .Select(static p => new Lazy<IAssetArchive>(() => VpkArchive.Open(p)))
+                .Concat(GmaArchive.FindArchives(path.Root, maxDepth: 1)
+                    .Select(static p => new Lazy<IAssetArchive>(() => GmaArchive.Open(p))))
+                .ToArray();
         }
 
         public GameSearchPath Path { get; }
 
-        /// <summary>Ленивые обёртки над VPK: архив открывается при первом обращении.</summary>
-        public Lazy<VpkArchive>[] Archives { get; }
+        /// <summary>Ленивые обёртки над архивами: файл открывается при первом обращении.</summary>
+        public Lazy<IAssetArchive>[] Archives { get; }
 
         /// <summary>Ищет файл в россыпи. <c>File.Exists</c> на Windows не учитывает регистр — это и нужно.</summary>
         public string? FindLooseFile(string logicalPath)
         {
+            if (File.Exists(Path.Root))
+            {
+                return null;
+            }
+
             var candidate = System.IO.Path.Combine(
                 Path.Root,
                 logicalPath.Replace('/', System.IO.Path.DirectorySeparatorChar));
 
             return File.Exists(candidate) ? candidate : null;
         }
+
+        /// <summary>Открывает архив, определяя формат по расширению.</summary>
+        private static IAssetArchive OpenArchive(string filePath)
+            => System.IO.Path.GetExtension(filePath).Equals(".gma", StringComparison.OrdinalIgnoreCase)
+                ? GmaArchive.Open(filePath)
+                : VpkArchive.Open(filePath);
 
         public void Dispose()
         {

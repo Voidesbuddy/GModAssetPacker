@@ -38,7 +38,7 @@ public readonly record struct VpkEntry(
 /// <c>pak01_000.vpk</c>, <c>pak01_001.vpk</c> и т. д. Дерево читается один раз и держится
 /// в памяти (это десятки тысяч записей), тома открываются по требованию.
 /// </remarks>
-public sealed class VpkArchive : IDisposable
+public sealed class VpkArchive : IAssetArchive
 {
     private const uint Signature = 0x55AA1234;
     private const ushort TerminatorEndOfDirectory = 0xFFFF;
@@ -74,12 +74,35 @@ public sealed class VpkArchive : IDisposable
     /// <summary>Все файлы архива, ключ — путь в нижнем регистре.</summary>
     public IReadOnlyDictionary<string, VpkEntry> Entries => _entries;
 
+    /// <summary>Сколько файлов в архиве.</summary>
+    public int Count => _entries.Count;
+
+    /// <summary>Возвращает размер файла, если он есть в архиве.</summary>
+    public bool TryGetSize(string logicalPath, out long size)
+    {
+        if (_entries.TryGetValue(NormalizeKey(logicalPath), out var entry))
+        {
+            size = entry.Size;
+            return true;
+        }
+
+        size = 0;
+        return false;
+    }
+
     /// <summary>Является ли файл «оглавлением» VPK.</summary>
     public static bool IsDirectoryVpk(string filePath)
         => Path.GetExtension(filePath).Equals(".vpk", StringComparison.OrdinalIgnoreCase)
            && Path.GetFileNameWithoutExtension(filePath).EndsWith("_dir", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Находит все <c>*_dir.vpk</c> в каталоге (без рекурсии).</summary>
+    /// <summary>
+    /// Находит VPK-архивы в каталоге (без рекурсии).
+    /// </summary>
+    /// <remarks>
+    /// Сначала берутся штатные <c>*_dir.vpk</c> — так упаковывает <c>vpk.exe</c>. Если их нет,
+    /// проверяются остальные <c>.vpk</c>: некоторые инструменты собирают архив одним файлом
+    /// без суффикса <c>_dir</c>. Тома <c>pak01_000.vpk</c> пропускаются — заголовка у них нет.
+    /// </remarks>
     public static IEnumerable<string> FindArchives(string directory)
     {
         if (!Directory.Exists(directory))
@@ -87,9 +110,34 @@ public sealed class VpkArchive : IDisposable
             return [];
         }
 
-        return Directory
-            .EnumerateFiles(directory, "*_dir.vpk", SearchOption.TopDirectoryOnly)
-            .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase);
+        var all = Directory
+            .EnumerateFiles(directory, "*.vpk", SearchOption.TopDirectoryOnly)
+            .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var directories = all.Where(IsDirectoryVpk).ToList();
+        if (directories.Count > 0)
+        {
+            return directories;
+        }
+
+        return all.Where(static path => !LooksLikeVolumePart(path));
+    }
+
+    /// <summary>Похоже ли имя на том многотомного архива: <c>pak01_000.vpk</c>.</summary>
+    private static bool LooksLikeVolumePart(string filePath)
+    {
+        var name = Path.GetFileNameWithoutExtension(filePath);
+        var underscore = name.LastIndexOf('_');
+
+        if (underscore < 0 || underscore == name.Length - 1)
+        {
+            return false;
+        }
+
+        var suffix = name[(underscore + 1)..];
+
+        return suffix.Length == 3 && suffix.All(char.IsAsciiDigit);
     }
 
     /// <summary>Открывает архив и разбирает дерево.</summary>

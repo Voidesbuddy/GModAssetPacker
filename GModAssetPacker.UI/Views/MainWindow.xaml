@@ -386,6 +386,38 @@
 
                     <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
                         <StackPanel>
+                            <TextBlock Style="{StaticResource SectionTitleTextStyle}" Text="ГДЕ ИСКАЛИ" />
+
+                            <TextBlock Style="{StaticResource CaptionTextStyle}"
+                                       Text="{Binding SearchSourcesSummary}" />
+
+                            <ItemsControl Margin="0,8,0,0"
+                                          ItemsSource="{Binding SearchSources}"
+                                          MaxHeight="150"
+                                          Visibility="{Binding HasSearchSources, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                <ItemsControl.Template>
+                                    <ControlTemplate TargetType="ItemsControl">
+                                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                            <ItemsPresenter />
+                                        </ScrollViewer>
+                                    </ControlTemplate>
+                                </ItemsControl.Template>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Margin="0,0,0,4"
+                                                   FontFamily="Consolas, Cascadia Mono, Courier New"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                                   Text="{Binding}"
+                                                   TextWrapping="Wrap" />
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+                        <StackPanel>
                             <TextBlock Style="{StaticResource SectionTitleTextStyle}" Text="ФИЛЬТРЫ" />
 
                             <CheckBox Content="Исключать стандартный контент" IsChecked="{Binding ExcludeStockContent}" />

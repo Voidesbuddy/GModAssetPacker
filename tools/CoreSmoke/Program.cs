@@ -45,6 +45,10 @@ try
     await ResolverAsync();
 
     Console.WriteLine();
+    Console.WriteLine("=== 5b. Вложенные аддоны, mount.cfg, GMA ===");
+    await AddonDiscoveryAsync();
+
+    Console.WriteLine();
     Console.WriteLine("=== 6. Фильтры ===");
     Filters();
 
@@ -655,6 +659,128 @@ async Task LiveUpdateCheckAsync()
     }
 }
 
+/// <summary>Проверяет раскладки аддонов, которые раньше не находились: вложенные папки, mount.cfg, GMA.</summary>
+async Task AddonDiscoveryAsync()
+{
+    var game = Path.Combine(root, "game2");
+    var garrysmod = Path.Combine(game, "garrysmod");
+    var addons = Path.Combine(garrysmod, "addons");
+    var external = Path.Combine(root, "external-mount");
+
+    Write(Path.Combine(addons, "SingleAddon", "materials", "single", "plain.vmt"), "VertexLitGeneric {}");
+    Write(Path.Combine(addons, "NestedPack", "AddonA", "materials", "nested_a", "deep.vmt"), "VertexLitGeneric {}");
+    Write(Path.Combine(addons, "NestedPack", "AddonB", "models", "nested_b", "thing.mdl"), "MDL");
+    Write(Path.Combine(addons, "DeepPack", "level1", "level2", "sound", "deep", "noise.wav"), "RIFF");
+    Write(Path.Combine(addons, "NestedPack", "AddonA", "materials", "nested_a", "extra.vmt"), "VertexLitGeneric {}");
+    Write(Path.Combine(external, "materials", "mounted", "from_cfg.vmt"), "VertexLitGeneric {}");
+    Write(Path.Combine(garrysmod, "materials", "loose", "in_mod.vmt"), "VertexLitGeneric {}");
+    Write(Path.Combine(game, "hl2", "materials", "stock", "base.vmt"), "VertexLitGeneric {}");
+
+    // mount.cfg указывает на папку вне установки игры — так подключают сторонний контент.
+    Directory.CreateDirectory(Path.Combine(garrysmod, "cfg"));
+    File.WriteAllText(
+        Path.Combine(garrysmod, "cfg", "mount.cfg"),
+        $"\"mountcfg\"\n{{\n\t\"customcontent\"\t\"{external.Replace("\\", "\\\\")}\"\n}}\n");
+
+    // Аддон мастерской: и в корне addons, и в подпапке.
+    Fixtures.BuildGma(
+        Path.Combine(addons, "WorkshopPack.gma"),
+        ("materials/gma/inside.vmt", "VertexLitGeneric {}"u8.ToArray()),
+        ("models/gma/prop.mdl", "MDL"u8.ToArray()));
+
+    Directory.CreateDirectory(Path.Combine(addons, "SubFolder"));
+    Fixtures.BuildGma(
+        Path.Combine(addons, "SubFolder", "Nested.gma"),
+        ("materials/gma/nested.vmt", "VertexLitGeneric {}"u8.ToArray()));
+
+    var paths = GameSearchPaths.FromInstallRoot(game);
+    Console.WriteLine($"   найдено корней поиска: {paths.Count}");
+
+    foreach (var path in paths)
+    {
+        Console.WriteLine($"     · {path.Label}");
+    }
+
+    Check(paths.Any(p => p.Label == "addon: NestedPack/AddonA"), "вложенный аддон AddonA найден как корень");
+    Check(paths.Any(p => p.Label == "addon: NestedPack/AddonB"), "вложенный аддон AddonB найден как корень");
+    Check(paths.Any(p => p.Label == "addon: DeepPack/level1/level2"), "аддон с двойной вложенностью найден");
+    Check(paths.Any(p => p.Label == "GMA: WorkshopPack.gma"), "GMA в корне addons найден");
+    Check(paths.Any(p => p.Label == "GMA: Nested.gma"), "GMA в подпапке addons найден");
+    Check(paths.Any(p => p.Label.StartsWith("mount.cfg:", StringComparison.Ordinal)), "точка монтирования из mount.cfg найдена");
+    Check(paths.Any(p => p.Label == "garrysmod" && p.IsStock), "папка мода помечена стандартной");
+
+    using var resolver = new GamePathResolver(paths);
+
+    // Главное: ассеты из вложенных папок теперь находятся.
+    var deepMaterial = resolver.Resolve("materials/nested_a/deep.vmt");
+    Check(deepMaterial is not null, "материал из вложенного аддона найден");
+    Check(deepMaterial is { IsStock: false }, "материал из аддона не считается стандартным");
+
+    var deepModel = resolver.Resolve("models/nested_b/thing.mdl");
+    Check(deepModel is not null, "модель из соседнего вложенного аддона найдена");
+
+    var deepSound = resolver.Resolve("sound/deep/noise.wav");
+    Check(deepSound is not null, "звук из аддона с двойной вложенностью найден");
+
+    var single = resolver.Resolve("materials/single/plain.vmt");
+    Check(single is not null, "аддон без вложенности по-прежнему находится");
+
+    var gma = resolver.Resolve("materials/gma/inside.vmt");
+    Check(gma is not null, "материал внутри GMA найден");
+    Check(gma is { IsStock: false }, "содержимое GMA не считается стандартным");
+
+    var nestedGma = resolver.Resolve("materials/gma/nested.vmt");
+    Check(nestedGma is not null, "материал из GMA в подпапке найден");
+
+    var mounted = resolver.Resolve("materials/mounted/from_cfg.vmt");
+    Check(mounted is not null, "материал из точки монтирования mount.cfg найден");
+
+    var loose = resolver.Resolve("materials/loose/in_mod.vmt");
+    Check(loose is not null, "россыпь прямо в garrysmod найдена");
+
+    var stock = resolver.Resolve("materials/stock/base.vmt");
+    Check(stock is not null, "файл из папки игры найден");
+
+    // Чтение содержимого из GMA не должно захватывать соседнюю запись.
+    using (var stream = gma!.OpenRead())
+    using (var reader = new StreamReader(stream, Encoding.UTF8))
+    {
+        Equal("VertexLitGeneric {}", reader.ReadToEnd(), "содержимое из GMA прочитано точно");
+
+        using var nestedStream = nestedGma!.OpenRead();
+        using var nestedReader = new StreamReader(nestedStream, Encoding.UTF8);
+        Equal("VertexLitGeneric {}", nestedReader.ReadToEnd(), "содержимое вложенного GMA прочитано точно");
+    }
+
+    var described = resolver.DescribeSources();
+    Check(described.Count == paths.Count, $"описание источников совпадает с числом корней ({described.Count})");
+    Check(described.Any(d => d.Contains("GMA", StringComparison.Ordinal)), "в описании источников видны GMA");
+
+    // Полный проход: ассеты должны разрешиться, а не остаться «не найдены».
+    var assets = new List<AssetItem>
+    {
+        new() { LogicalPath = "materials/nested_a/deep.vmt", Type = AssetType.Material },
+        new() { LogicalPath = "models/nested_b/thing.mdl", Type = AssetType.Model },
+        new() { LogicalPath = "sound/deep/noise.wav", Type = AssetType.Sound },
+        new() { LogicalPath = "materials/gma/inside.vmt", Type = AssetType.Material },
+        new() { LogicalPath = "materials/mounted/from_cfg.vmt", Type = AssetType.Material },
+    };
+
+    var summary = await new AssetResolutionService(resolver).ResolveAsync(assets);
+
+    Console.WriteLine($"   найдено: {summary.Resolved}, стандартных: {summary.Stock}, отсутствуют: {summary.Missing}");
+
+    Equal(0, summary.Missing, "ничего не потеряно при вложенных раскладках");
+    Check(assets.All(a => a.Status == AssetStatus.Resolved), "все ассеты помечены найденными");
+
+    // Уборка за собой, чтобы временный каталог не разрастался.
+    void Write(string path, string content)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, content);
+    }
+}
+
 //  ============================  Утилиты  ============================
 
 void Check(bool condition, string what)
@@ -1004,6 +1130,51 @@ internal static class Fixtures
 
     private static void WriteUInt32(Stream stream, uint value) => stream.Write(BitConverter.GetBytes(value));
 
+    /// <summary>
+    /// Собирает аддон в формате GMA: заголовок, таблица файлов, затем содержимое подряд.
+    /// Раскладка повторяет то, что пишет <c>gmad.exe</c>, чтобы проверять настоящий формат, а не мок.
+    /// </summary>
+    public static void BuildGma(string path, params (string Name, byte[] Data)[] files)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+
+        using var stream = File.Create(path);
+        using var writer = new BinaryWriter(stream, Encoding.UTF8);
+
+        writer.Write(Encoding.ASCII.GetBytes("GMAD"));
+        writer.Write((byte)3);   // версия
+        writer.Write(0UL);       // steamid автора
+        writer.Write(0L);        // метка времени
+        WriteGmaString(writer, string.Empty);   // требуемый контент
+        WriteGmaString(writer, "Test Addon");   // название
+        WriteGmaString(writer, "Описание");     // описание
+        WriteGmaString(writer, "Автор");        // автор
+        writer.Write(1);                        // версия аддона
+
+        writer.Write(files.Length);
+
+        foreach (var (name, data) in files)
+        {
+            WriteGmaString(writer, name);
+            writer.Write((long)data.Length);
+            writer.Write(0u);   // контрольная сумма записи
+        }
+
+        foreach (var (_, data) in files)
+        {
+            writer.Write(data);
+        }
+
+        writer.Write(0u);   // контрольная сумма всего аддона
+        writer.Flush();
+    }
+
+    private static void WriteGmaString(BinaryWriter writer, string value)
+    {
+        writer.Write(Encoding.UTF8.GetBytes(value));
+        writer.Write((byte)0);
+    }
+
     private static void WriteUInt16(Stream stream, ushort value) => stream.Write(BitConverter.GetBytes(value));
 
     private static void WriteString(Stream stream, string value)
@@ -1033,7 +1204,7 @@ internal static class Fixtures
         }
         """;
 
-    /// <summary>Собирает ZIP с одним файлом — используется как «архив обновления».</summary>
+    /// <summary>Собирает ZIP с одним файлом — используется как «архив обновления».</summary></summary>
     public static byte[] BuildZip(params (string Name, byte[] Data)[] entries)
     {
         using var memory = new MemoryStream();

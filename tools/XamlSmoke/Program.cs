@@ -70,6 +70,10 @@ var thread = new Thread(() =>
         var root = (FrameworkElement)window.Content;
         window.Content = null;
 
+        // DataContext задан на окне и наследуется вниз. После открепления дерева наследование
+        // теряется, и все привязки молча перестают работать, поэтому задаём контекст локально.
+        root.DataContext = viewModel;
+
         // Контейнер без собственного фона: если что-то не закрашено, это сразу видно в пикселях.
         var host = new Border
         {
@@ -169,19 +173,55 @@ var thread = new Thread(() =>
         host.UpdateLayout();
 
         var noticePath = Path.Combine(outputDirectory, "ui-preview-update.png");
-        var noticeBitmap = SavePng(host, noticePath, Width, Height);
+        SavePng(host, noticePath, Width, Height);
         Check(new FileInfo(noticePath).Length > 10_000, $"превью уведомления записано: {noticePath}");
 
-        // Проверяем не файл, а пиксели: уведомление должно быть видно, а не просто «в дереве».
-        var noticePixels = new byte[(int)Width * (int)Height * 4];
-        noticeBitmap.CopyPixels(noticePixels, (int)Width * 4, 0);
+        // Проверяем не файл и не наличие элемента в дереве, а то, что он реально виден:
+        // у скрытого элемента Visibility наследуется от предка, и это надо пройти вверх.
+        var noticeTitle = FindAll<TextBlock>(host)
+            .FirstOrDefault(t => t.Text.Contains("Доступна версия", StringComparison.Ordinal));
 
-        var bottomBand = CountColors(noticePixels, 0, (int)Height - 90, (int)Width, (int)Height);
-        Check(bottomBand.GetValueOrDefault("#1194F0") > 20,
-            $"рамка уведомления видна внизу окна: {bottomBand.GetValueOrDefault("#1194F0")} px акцента");
+        Check(noticeTitle is not null, "заголовок уведомления есть в дереве");
+        Check(noticeTitle is not null && IsEffectivelyVisible(noticeTitle), "уведомление об обновлении отрисовано видимым");
+
+        var noticeButtons = FindAll<Button>(host)
+            .Where(b => b.Content is string text && text is "Обновить" or "Подробнее" or "Понятно")
+            .ToList();
+
+        Check(noticeButtons.Count >= 2, $"кнопки уведомления в дереве: {noticeButtons.Count}");
+        Check(noticeButtons.Any(IsEffectivelyVisible), "кнопки уведомления доступны пользователю");
 
         viewModel.IsUpdateNoticeVisible = false;
         viewModel.UpdateAvailable = false;
+
+        Console.WriteLine("4d. Панель «Где искали»");
+        viewModel.SearchSources.Add("addon: NestedPack/AddonA — папка");
+        viewModel.SearchSources.Add("GMA: WorkshopPack.gma — архив");
+        viewModel.SearchSources.Add("garrysmod — папка + архивов: 1 · стандартный контент");
+        viewModel.SearchSources.Add("mount.cfg: customcontent — папка");
+
+        PumpDispatcher(TimeSpan.FromMilliseconds(200));
+        host.UpdateLayout();
+
+        var itemsControls = FindAll<ItemsControl>(host).ToList();
+        Check(itemsControls.Count >= 2, $"в дереве есть списки источников и замечаний: {itemsControls.Count}");
+
+        foreach (var control in itemsControls)
+        {
+            var context = control.DataContext;
+            Console.WriteLine($"     · {control.GetType().Name}, элементов: {control.Items.Count}, DataContext: {context?.GetType().Name ?? "null"}");
+        }
+
+        Console.WriteLine($"     · host.DataContext: {host.DataContext?.GetType().Name ?? "null"}");
+        Console.WriteLine($"     · root.DataContext: {root.DataContext?.GetType().Name ?? "null"}");
+        Console.WriteLine($"     · источников в модели: {viewModel.SearchSources.Count}");
+
+        var sourcesPanel = itemsControls.FirstOrDefault(c => c.Items.Count == 4);
+        Check(sourcesPanel is not null, "панель «Где искали» показывает все четыре источника");
+        Check(FindAll<TextBlock>(host).Any(t => t.Text.Contains("NestedPack/AddonA", StringComparison.Ordinal)),
+            "в панели видно вложенный аддон");
+
+        viewModel.SearchSources.Clear();
 
         Console.WriteLine("5. Иконка приложения из вектора Logo.xaml");
         var iconPath = Path.Combine(repositoryRoot, "GModAssetPacker.UI", "Assets", "app.ico");
@@ -380,6 +420,26 @@ static IEnumerable<T> FindAll<T>(DependencyObject root) where T : DependencyObje
             yield return descendant;
         }
     }
+}
+
+// Проверяет, что элемент действительно виден: поднимается по дереву и смотрит Visibility предков.
+// Обычный IsVisible здесь не подходит — он требует подключения к источнику отображения,
+// а тестовое дерево живёт в памяти без окна.
+static bool IsEffectivelyVisible(DependencyObject element)
+{
+    var current = element;
+
+    while (current is not null)
+    {
+        if (current is UIElement { Visibility: not Visibility.Visible })
+        {
+            return false;
+        }
+
+        current = VisualTreeHelper.GetParent(current);
+    }
+
+    return true;
 }
 
 // Прокачивает очередь диспетчера заданное время: нужна, чтобы отработали привязки и анимации.

@@ -64,6 +64,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     /// <summary>Замечания разбора: битые ссылки, неизвестные значения, проблемы чтения.</summary>
     public ObservableCollection<string> Warnings { get; } = [];
 
+    /// <summary>
+    /// Где программа искала файлы: корни поиска с пометкой вида и признаком стандартного контента.
+    /// Список нужен, когда ассеты не находятся: сразу видно, попала ли папка аддона в поиск.
+    /// </summary>
+    public ObservableCollection<string> SearchSources { get; } = [];
+
     //  ===========================  Пути  ===========================
 
     /// <summary>Исходник карты: файл <c>.vmf</c> или <c>.bsp</c>.</summary>
@@ -151,6 +157,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     /// <summary>Есть ли замечания.</summary>
     public bool HasWarnings => Warnings.Count > 0;
+
+    /// <summary>Найдены ли места поиска (папки аддонов, архивы, mount.cfg).</summary>
+    public bool HasSearchSources => SearchSources.Count > 0;
+
+    /// <summary>Короткая сводка по источникам для интерфейса.</summary>
+    public string SearchSourcesSummary => SearchSources.Count == 0
+        ? "Ничего не найдено: укажите папку Garry's Mod с подпапкой garrysmod."
+        : $"Мест поиска: {SearchSources.Count}";
 
     /// <summary>Всего ссылок на ассеты.</summary>
     public int TotalCount => Assets.Count;
@@ -412,7 +426,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         Assets.Clear();
         Warnings.Clear();
+        SearchSources.Clear();
         OnPropertyChanged(nameof(HasWarnings));
+        OnPropertyChanged(nameof(HasSearchSources));
+        OnPropertyChanged(nameof(SearchSourcesSummary));
         StatusText = "Список очищен.";
     }
 
@@ -455,8 +472,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         ResetResolver();
 
-        // Открытие оглавлений VPK — дисковые операции, поэтому на пуле потоков.
+        // Открытие оглавлений архивов — дисковые операции, поэтому на пуле потоков.
         _resolver = await Task.Run(() => new GamePathResolver(searchPaths), token).ConfigureAwait(true);
+
+        // Показываем, куда программа смотрела: без этого непонятно, почему ассеты «не найдены».
+        SearchSources.Clear();
+        foreach (var source in _resolver.DescribeSources())
+        {
+            SearchSources.Add(source);
+        }
+
+        OnPropertyChanged(nameof(HasSearchSources));
+        OnPropertyChanged(nameof(SearchSourcesSummary));
 
         var service = new AssetResolutionService(_resolver);
         var summary = await service.ResolveAsync(Assets, progress, token).ConfigureAwait(true);
@@ -471,7 +498,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             token).ConfigureAwait(true);
 
         StatusText = $"Найдено: {summary.Resolved}, стандартных: {summary.Stock}, отсутствуют: {summary.Missing}"
-                     + $"; архивов VPK: {_resolver.ArchiveCount}. К упаковке: {PackableCount}.";
+                     + $"; мест поиска: {_resolver.RootCount}, архивов: {_resolver.ArchiveCount}."
+                     + $" К упаковке: {PackableCount}.";
 
         OnPropertyChanged(nameof(PackableCount));
         PackCommand.NotifyCanExecuteChanged();
