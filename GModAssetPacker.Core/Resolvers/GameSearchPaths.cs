@@ -6,9 +6,11 @@ namespace GModAssetPacker.Core.Resolvers;
 /// <summary>Итог определения мест поиска вместе с пояснениями для пользователя.</summary>
 /// <param name="Paths">Найденные места поиска в порядке приоритета.</param>
 /// <param name="Notes">Что проверено и что не найдено — показывается в интерфейсе.</param>
+/// <param name="Warnings">То, на что пользователю стоит обратить внимание.</param>
 public readonly record struct SearchPathDiscovery(
     IReadOnlyList<GameSearchPath> Paths,
-    IReadOnlyList<string> Notes);
+    IReadOnlyList<string> Notes,
+    IReadOnlyList<string> Warnings);
 
 /// <summary>
 /// Строит список корней поиска по установленному Garry's Mod.
@@ -59,6 +61,7 @@ public static class GameSearchPaths
     {
         var result = new List<GameSearchPath>();
         var notes = new List<string>();
+        var warnings = new List<string>();
         var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         void Add(string? root, string label, bool isStock)
@@ -122,17 +125,43 @@ public static class GameSearchPaths
                 notes.Add($"Папка не найдена: {path}");
             }
 
-            return new SearchPathDiscovery(result, notes);
+            return new SearchPathDiscovery(result, notes, warnings);
         }
 
         var trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var (installRoot, modFolder, addonsFolder) = ResolveLayout(trimmed);
 
-        // 1. Распакованные аддоны.
+        // В Steam может быть несколько библиотек, и Garry's Mod установлен не в одной.
+        // Если в выбранной установке аддонов нет, ищем их в соседних, иначе программа
+        // будет искать контент не там, где он лежит.
+        var installations = FindGarrysModInstallations(installRoot, modFolder);
+        var others = installations
+            .Where(installation => !installation.Equals(installRoot, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (others.Count > 0)
+        {
+            notes.Add($"Другие установки Garry's Mod: {string.Join(", ", others)}");
+        }
+
+        // 1. Распакованные аддоны: своя установка плюс соседние.
         var addonCount = 0;
         var checkedAddonsPaths = new List<string>();
+        var addonsFromOtherInstall = new List<string>();
 
+        var locations = new List<(string Folder, bool FromOtherInstall)>();
         foreach (var candidate in Candidates(addonsFolder, modFolder, installRoot))
+        {
+            locations.Add((candidate, false));
+        }
+
+        foreach (var installation in others)
+        {
+            locations.Add((Path.Combine(installation, GarrysModFolder, AddonsFolder), true));
+            locations.Add((Path.Combine(installation, AddonsFolder), true));
+        }
+
+        foreach (var (candidate, fromOther) in locations)
         {
             checkedAddonsPaths.Add(candidate);
 
@@ -140,6 +169,8 @@ public static class GameSearchPaths
             {
                 continue;
             }
+
+            var foundHere = 0;
 
             foreach (var addon in SafeDirectories(candidate))
             {
@@ -156,7 +187,7 @@ public static class GameSearchPaths
 
                     if (result.Count > before)
                     {
-                        addonCount++;
+                        foundHere++;
                     }
                 }
             }
@@ -168,14 +199,35 @@ public static class GameSearchPaths
 
                 if (result.Count > before)
                 {
-                    addonCount++;
+                    foundHere++;
                 }
+            }
+
+            addonCount += foundHere;
+
+            if (foundHere > 0 && fromOther)
+            {
+                addonsFromOtherInstall.Add(candidate);
             }
         }
 
-        notes.Add(addonCount > 0
-            ? $"Аддоны: найдено мест с контентом — {addonCount}."
-            : $"Аддоны не найдены. Проверены пути: {string.Join(", ", checkedAddonsPaths)}");
+        if (addonCount == 0)
+        {
+            notes.Add($"Аддоны не найдены. Проверены пути: {string.Join(", ", checkedAddonsPaths)}");
+            warnings.Add("Аддоны не найдены ни в одной установке Garry's Mod. Проверьте, что указана папка "
+                         + "с игрой, где лежит garrysmod\\addons, или добавьте папку вручную.");
+        }
+        else
+        {
+            notes.Add($"Аддоны: найдено мест с контентом — {addonCount}.");
+
+            if (addonsFromOtherInstall.Count > 0)
+            {
+                warnings.Add("Аддоны взяты из другой установки Garry's Mod, а не из выбранной: "
+                             + string.Join(", ", addonsFromOtherInstall)
+                             + ". Убедитесь, что выбрана нужная папка игры.");
+            }
+        }
 
         // 2. Папка, которую выбрал пользователь.
         if (modFolder is null)
@@ -238,12 +290,24 @@ public static class GameSearchPaths
             }
         }
 
-        // 5. Точки монтирования из mount.cfg.
+        // 5. Точки монтирования из mount.cfg — из своей установки и из соседних:
+        //    в них часто и перечислены папки аддонов.
         var mountedGames = new HashSet<string>(MountedGames, StringComparer.OrdinalIgnoreCase);
         var mountCount = 0;
 
-        foreach (var config in FindMountConfigs(installRoot, modFolder))
+        var mountConfigs = new List<string>();
+
+        foreach (var installation in installations)
         {
+            mountConfigs.AddRange(FindMountConfigs(installation, Path.Combine(installation, GarrysModFolder)));
+        }
+
+        mountConfigs.AddRange(FindMountConfigs(installRoot, modFolder));
+
+        foreach (var config in mountConfigs.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            notes.Add($"mount.cfg: читается {config}");
+
             foreach (var (name, mountPath) in ReadMountConfig(config))
             {
                 var resolved = Path.IsPathRooted(mountPath)
@@ -252,6 +316,7 @@ public static class GameSearchPaths
 
                 // Смонтированная игра есть у любого, у кого она куплена; своя папка — нет.
                 var isStock = mountedGames.Contains(name) || mountedGames.Contains(Path.GetFileName(resolved));
+                var exists = Directory.Exists(resolved) || File.Exists(resolved);
 
                 var before = result.Count;
                 Add(resolved, $"mount.cfg: {name}", isStock);
@@ -259,11 +324,16 @@ public static class GameSearchPaths
                 if (result.Count > before)
                 {
                     mountCount++;
-                    mountedGames.Add(name);
                 }
-                else
+                else if (!exists)
                 {
                     notes.Add($"mount.cfg: путь не найден — {name} → {resolved}");
+                }
+
+                // Имя запоминаем в любом случае: по нему потом ищется папка игры с тем же названием.
+                if (exists)
+                {
+                    mountedGames.Add(name);
                 }
             }
         }
@@ -280,8 +350,18 @@ public static class GameSearchPaths
         }
         else
         {
-            notes.Add($"Папка {GarrysModFolder} не найдена в «{trimmed}». Укажите папку Garry's Mod "
-                      + "или добавьте папку с аддонами вручную.");
+            warnings.Add($"Папка {GarrysModFolder} не найдена в «{trimmed}». Укажите папку Garry's Mod "
+                         + "или добавьте папку с аддонами вручную.");
+        }
+
+        foreach (var installation in installations)
+        {
+            if (installation.Equals(installRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            Add(Path.Combine(installation, GarrysModFolder), $"{GarrysModFolder} ({installation})", isStock: true);
         }
 
         foreach (var game in mountedGames)
@@ -291,7 +371,7 @@ public static class GameSearchPaths
 
         notes.Add($"Всего мест поиска: {result.Count}.");
 
-        return new SearchPathDiscovery(result, notes);
+        return new SearchPathDiscovery(result, notes, warnings);
     }
 
     /// <summary>
@@ -344,6 +424,155 @@ public static class GameSearchPaths
         {
             yield return Path.Combine(installRoot, AddonsFolder);
         }
+    }
+
+    /// <summary>
+    /// Ищет все установки Garry's Mod, известные Steam.
+    /// </summary>
+    /// <remarks>
+    /// Steam хранит список библиотек в <c>steamapps/libraryfolders.vdf</c>. Игра может стоять
+    /// не в той библиотеке, которую выбрал пользователь, и тогда аддонов в выбранной папке
+    /// просто нет — их нужно искать в соседней.
+    /// </remarks>
+    private static List<string> FindGarrysModInstallations(string? installRoot, string? modFolder)
+    {
+        var installations = new List<string>();
+
+        void Add(string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate) || !Directory.Exists(candidate))
+            {
+                return;
+            }
+
+            var full = Path.GetFullPath(candidate);
+
+            if (!installations.Contains(full, StringComparer.OrdinalIgnoreCase))
+            {
+                installations.Add(full);
+            }
+        }
+
+        Add(installRoot);
+
+        if (modFolder is not null)
+        {
+            Add(Path.GetDirectoryName(modFolder));
+        }
+
+        foreach (var library in FindSteamLibraries(installRoot ?? modFolder))
+        {
+            Add(Path.Combine(library, "steamapps", "common", "GarrysMod"));
+        }
+
+        return installations;
+    }
+
+    /// <summary>Возвращает корни библиотек Steam, включая саму установку.</summary>
+    private static List<string> FindSteamLibraries(string? anyPath)
+    {
+        var libraries = new List<string>();
+
+        if (string.IsNullOrWhiteSpace(anyPath))
+        {
+            return libraries;
+        }
+
+        // Поднимаемся к steamapps: …/steamapps/common/GarrysMod[/garrysmod].
+        var current = new DirectoryInfo(anyPath);
+
+        while (current is not null
+               && !current.Name.Equals("steamapps", StringComparison.OrdinalIgnoreCase)
+               && current.Parent is not null)
+        {
+            current = current.Parent;
+        }
+
+        if (current is null || !current.Name.Equals("steamapps", StringComparison.OrdinalIgnoreCase))
+        {
+            return libraries;
+        }
+
+        var steamRoot = current.Parent?.FullName;
+
+        if (steamRoot is not null)
+        {
+            libraries.Add(steamRoot);
+        }
+
+        foreach (var library in ReadLibraryFolders(Path.Combine(current.FullName, "libraryfolders.vdf")))
+        {
+            if (!libraries.Contains(library, StringComparer.OrdinalIgnoreCase))
+            {
+                libraries.Add(library);
+            }
+        }
+
+        return libraries;
+    }
+
+    /// <summary>
+    /// Читает <c>libraryfolders.vdf</c> и возвращает пути библиотек.
+    /// </summary>
+    /// <remarks>
+    /// Формат менялся: в новых версиях Steam это блоки с ключом <c>path</c>, в старых —
+    /// пары «номер — путь». Поддерживаются оба варианта.
+    /// </remarks>
+    public static IReadOnlyList<string> ReadLibraryFolders(string configPath)
+    {
+        var result = new List<string>();
+
+        if (!File.Exists(configPath))
+        {
+            return result;
+        }
+
+        try
+        {
+            using var stream = File.OpenRead(configPath);
+            var serializer = KVSerializer.Create(KVSerializationFormat.KeyValues1Text);
+            var document = serializer.Deserialize(stream, KVSerializerOptions.DefaultOptions);
+
+            foreach (var (key, child) in document.Root.Children)
+            {
+                if (string.IsNullOrWhiteSpace(key))
+                {
+                    continue;
+                }
+
+                string? path;
+
+                if (child.Count > 0)
+                {
+                    path = child.TryGetValue("path", out var pathValue) && pathValue is not null
+                        ? pathValue.ToString(CultureInfo.InvariantCulture)
+                        : null;
+                }
+                else
+                {
+                    path = child.ToString(CultureInfo.InvariantCulture);
+                }
+
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    continue;
+                }
+
+                // В VDF обратные слэши экранированы, а библиотека при разборе их не снимает.
+                var normalized = NormalizePath(path);
+
+                if (normalized.Length > 0 && !result.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+                {
+                    result.Add(normalized);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is KeyValueException or IOException or UnauthorizedAccessException)
+        {
+            // Битый файл библиотек не должен мешать поиску.
+        }
+
+        return result;
     }
 
     /// <summary>Находит папки, внутри которых лежат каталоги ассетов.</summary>
@@ -452,8 +681,15 @@ public static class GameSearchPaths
     /// Читает точки монтирования из <c>mount.cfg</c>.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// Файл в формате KeyValues: блок <c>mountcfg</c>, внутри пары «имя — путь».
     /// Значение может быть абсолютным или относительным корня установки.
+    /// </para>
+    /// <para>
+    /// Обратные слэши в VDF принято экранировать (<c>C:\\Games\\GMod</c>), а разборщик
+    /// экранирование не снимает. Без нормализации путь превращается в несуществующий,
+    /// поэтому папки из <c>mount.cfg</c> не находились.
+    /// </para>
     /// </remarks>
     public static IReadOnlyList<(string Name, string Path)> ReadMountConfig(string configPath)
     {
@@ -477,7 +713,7 @@ public static class GameSearchPaths
                     continue;
                 }
 
-                var value = child.ToString(CultureInfo.InvariantCulture).Trim();
+                var value = NormalizePath(child.ToString(CultureInfo.InvariantCulture));
 
                 if (value.Length > 0)
                 {
@@ -491,6 +727,21 @@ public static class GameSearchPaths
         }
 
         return result;
+    }
+
+    /// <summary>Снимает экранирование обратных слэшей и лишние кавычки из значения VDF.</summary>
+    private static string NormalizePath(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        return value
+            .Trim()
+            .Trim('"')
+            .Replace("\\\\", "\\")
+            .TrimEnd('\\');
     }
 
     /// <summary>Перечисляет подпапки, не падая на отсутствии прав доступа.</summary>

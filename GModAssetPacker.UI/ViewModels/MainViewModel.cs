@@ -521,6 +521,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         var discovery = GameSearchPaths.Discover(GamePath, ExtraFolders);
         var searchPaths = discovery.Paths;
 
+        // Предупреждения видно сразу: чаще всего именно в них причина, почему ассеты не нашлись.
+        foreach (var warning in discovery.Warnings)
+        {
+            Warnings.Add(warning);
+        }
+
+        OnPropertyChanged(nameof(HasWarnings));
+
         if (searchPaths.Count == 0)
         {
             Warnings.Add($"В «{GamePath}» не найдена папка garrysmod — поиск файлов пропущен.");

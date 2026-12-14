@@ -53,6 +53,10 @@ try
     await NameSearchAsync();
 
     Console.WriteLine();
+    Console.WriteLine("=== 5d. Несколько библиотек Steam ===");
+    await MultiLibraryAsync();
+
+    Console.WriteLine();
     Console.WriteLine("=== 6. Фильтры ===");
     Filters();
 
@@ -852,6 +856,128 @@ async Task NameSearchAsync()
     Equal(1, summary.Missing, "отсутствующий файл не выдуман");
     Check(assets[0].SourceText.Contains("найден", StringComparison.Ordinal),
         $"в колонке «Источник» видно, как найден файл: «{assets[0].SourceText}»");
+
+    void Write(string path, string text)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, text);
+    }
+}
+
+/// <summary>
+/// Проверяет случай, когда Garry's Mod установлен в двух библиотеках Steam, а аддоны лежат
+/// только во второй. Выбрана при этом может быть любая.
+/// </summary>
+async Task MultiLibraryAsync()
+{
+    var steamRoot = Path.Combine(root, "steam-root");
+    var libraryA = Path.Combine(steamRoot, "steamLibrary");
+    var libraryB = Path.Combine(steamRoot, "steam");
+
+    // Библиотека A: игра есть, аддонов нет.
+    var modA = Path.Combine(libraryA, "steamapps", "common", "GarrysMod", "garrysmod");
+    Write(Path.Combine(modA, "materials", "base", "stock.vmt"), "VertexLitGeneric {}");
+
+    // Библиотека B: здесь и аддоны, и mount.cfg с путями к ним.
+    var modB = Path.Combine(libraryB, "steamapps", "common", "GarrysMod", "garrysmod");
+    var addon = Path.Combine(modB, "addons", "trybochist_content_pack");
+    Write(Path.Combine(addon, "materials", "custom", "pack.vmt"), "VertexLitGeneric {}");
+    Write(Path.Combine(addon, "models", "custom", "prop.mdl"), "MDL");
+
+    // Папка-контейнер внутри аддона: путь до контента глубже на уровень.
+    var nested = Path.Combine(modB, "addons", "metroproppack_1", "metroproppack_12222");
+    Write(Path.Combine(nested, "materials", "metro", "tunnel.vmt"), "VertexLitGeneric {}");
+
+    Directory.CreateDirectory(Path.Combine(modA, "cfg"));
+    File.WriteAllText(
+        Path.Combine(modA, "cfg", "mount.cfg"),
+        """
+        "mountcfg"
+        {
+        //    "cstrike"    "C:\steamcmd\steamapps\common\Counter-Strike Source Dedicated Server\cstrike"
+            "trybochist_content_pack"    "PLACEHOLDER_ADDON"
+        }
+        """.Replace("PLACEHOLDER_ADDON", addon.Replace("\\", "\\\\")));
+
+    Directory.CreateDirectory(Path.Combine(modB, "cfg"));
+
+    // libraryfolders.vdf: обе библиотеки зарегистрированы в Steam. Каждая библиотека хранит
+    // свой список, и в нём перечислены все остальные.
+    Directory.CreateDirectory(Path.Combine(libraryA, "steamapps"));
+    Directory.CreateDirectory(Path.Combine(libraryB, "steamapps"));
+
+    var libraryFolders = $$"""
+        "libraryfolders"
+        {
+        	"0"
+        	{
+        		"path"		"{{libraryA.Replace("\\", "\\\\")}}"
+        	}
+        	"1"
+        	{
+        		"path"		"{{libraryB.Replace("\\", "\\\\")}}"
+        	}
+        }
+        """;
+
+    File.WriteAllText(Path.Combine(libraryA, "steamapps", "libraryfolders.vdf"), libraryFolders);
+    File.WriteAllText(Path.Combine(libraryB, "steamapps", "libraryfolders.vdf"), libraryFolders);
+
+    // 1. Чтение списка библиотек.
+    var libraries = GameSearchPaths.ReadLibraryFolders(Path.Combine(libraryA, "steamapps", "libraryfolders.vdf"));
+
+    Check(libraries.Count == 2, $"библиотек найдено: {libraries.Count}");
+    Check(libraries.Any(l => l.Equals(libraryB, StringComparison.OrdinalIgnoreCase)), "вторая библиотека прочитана");
+    Check(libraries.All(l => !l.Contains("\\\\", StringComparison.Ordinal)), "экранирование слэшей снято");
+
+    // 2. Выбрана библиотека A, где аддонов нет: программа должна найти их в B.
+    var installA = Path.Combine(libraryA, "steamapps", "common", "GarrysMod");
+    var discovery = GameSearchPaths.Discover(installA);
+
+    Console.WriteLine($"   корней поиска: {discovery.Paths.Count}");
+
+    foreach (var note in discovery.Notes)
+    {
+        Console.WriteLine($"     · {note}");
+    }
+
+    Check(discovery.Paths.Any(p => p.Label == "addon: trybochist_content_pack"),
+        "аддон найден в другой библиотеке Steam");
+    Check(discovery.Paths.Any(p => p.Label.Contains("metroproppack_12222", StringComparison.Ordinal)),
+        "вложенная папка аддона найдена в другой библиотеке");
+    Check(discovery.Notes.Any(n => n.Contains("Другие установки Garry's Mod", StringComparison.Ordinal)),
+        "в пояснениях перечислены другие установки");
+    Check(discovery.Warnings.Any(w => w.Contains("другой установки", StringComparison.Ordinal)),
+        "пользователь предупреждён, что аддоны взяты из другой установки");
+
+    // 3. Ассеты из чужой библиотеки действительно находятся.
+    using (var resolver = new GamePathResolver(discovery.Paths))
+    {
+        Check(resolver.Resolve("materials/custom/pack.vmt") is not null, "материал аддона найден");
+        Check(resolver.Resolve("models/custom/prop.mdl") is not null, "модель аддона найдена");
+        Check(resolver.Resolve("materials/metro/tunnel.vmt") is not null, "материал из вложенной папки найден");
+        Check(resolver.Resolve("materials/base/stock.vmt") is not null, "контент своей установки тоже найден");
+    }
+
+    // 4. Выбрана библиотека B: mount.cfg указывает на существующий аддон.
+    var installB = Path.Combine(libraryB, "steamapps", "common", "GarrysMod");
+    var discoveryB = GameSearchPaths.Discover(installB);
+
+    Check(discoveryB.Paths.Any(p => p.Label == "addon: trybochist_content_pack"), "аддоны найдены и во второй установке");
+    Check(discoveryB.Notes.Any(n => n.Contains("mount.cfg: читается", StringComparison.Ordinal)),
+        "mount.cfg прочитан");
+
+    var resolved = new List<AssetItem>
+    {
+        new() { LogicalPath = "materials/custom/pack.vmt", Type = AssetType.Material },
+        new() { LogicalPath = "materials/metro/tunnel.vmt", Type = AssetType.Material },
+    };
+
+    using (var resolverB = new GamePathResolver(discoveryB.Paths))
+    {
+        var summary = await new AssetResolutionService(resolverB).ResolveAsync(resolved);
+        Equal(0, summary.Missing, "ничего не потеряно при выборе любой из установок");
+    }
 
     void Write(string path, string text)
     {
