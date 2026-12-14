@@ -285,6 +285,9 @@ var thread = new Thread(() =>
         Console.WriteLine("7. Уведомление об обновлении (подставной проверяльщик, без сети)");
         UpdateNotice();
 
+        Console.WriteLine("7b. Журнал работы");
+        LogChecks(repositoryRoot);
+
         Console.WriteLine("8. Модель AssetItem");
         var asset = new AssetItem
         {
@@ -421,6 +424,63 @@ static IEnumerable<T> FindAll<T>(DependencyObject root) where T : DependencyObje
             yield return descendant;
         }
     }
+}
+
+// Проверяет, что журнал действительно пишется на диск и содержит нужные записи.
+static void LogChecks(string repositoryRoot)
+{
+    // Журнал уже открыт при старте приложения — сначала проверяем именно его:
+    // по умолчанию он лежит рядом с программой, как и требуется.
+    var path = AppLog.FilePath;
+
+    Check(path is not null, $"журнал открыт при запуске: {path}");
+    Check(path is not null && path.StartsWith(AppContext.BaseDirectory, StringComparison.OrdinalIgnoreCase),
+        "по умолчанию журнал пишется рядом с программой");
+    Check(File.Exists(path), "файл журнала создан");
+
+    AppLog.Section("Проверка журнала");
+    AppLog.Info("обычная запись");
+    AppLog.Detail("пошаговая запись");
+    AppLog.Warn("предупреждение");
+    AppLog.Error("ошибка");
+
+    var text = ReadAllTextShared(path!);
+
+    Check(text.Contains("=== Проверка журнала ===", StringComparison.Ordinal), "раздел попал в журнал");
+    Check(text.Contains("ИНФО  обычная запись", StringComparison.Ordinal), "обычная запись попала в журнал");
+    Check(text.Contains("ШАГ  пошаговая запись", StringComparison.Ordinal), "пошаговая запись попала в журнал");
+    Check(text.Contains("ВНИМ  предупреждение", StringComparison.Ordinal), "предупреждение попало в журнал");
+    Check(text.Contains("ОШИБ  ошибка", StringComparison.Ordinal), "ошибка попала в журнал");
+    Check(text.Contains(DateTime.Now.Year.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal),
+        "в записях есть отметка времени");
+    Check(new FileInfo(path!).Length > 200, $"журнал не пустой: {new FileInfo(path!).Length} байт");
+
+    // Файл должен быть доступен на чтение, пока программа работает: его можно открыть и посмотреть.
+    using (var stream = new FileStream(path!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+    {
+        Check(stream.Length > 0, "журнал можно открыть, пока программа работает");
+    }
+
+    // Явно указанную папку тоже проверяем: закрываем журнал и открываем заново в другом месте.
+    AppLog.Shutdown();
+
+    var requestedDirectory = Path.Combine(repositoryRoot, ".tmp", "logs");
+    AppLog.Initialize(requestedDirectory);
+
+    Check(AppLog.FilePath?.StartsWith(requestedDirectory, StringComparison.OrdinalIgnoreCase) == true,
+        $"указанная папка журналов учитывается: {AppLog.FilePath}");
+
+    AppLog.Shutdown();
+}
+
+// Читает файл, который программа держит открытым на запись.
+// Обычный File.ReadAllText просит совместный доступ только на чтение и получает отказ,
+// поэтому здесь разрешён и доступ на запись — так же открывают файл редакторы.
+static string ReadAllTextShared(string path)
+{
+    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+    using var reader = new StreamReader(stream, detectEncodingFromByteOrderMarks: true);
+    return reader.ReadToEnd();
 }
 
 // Проверяет, что элемент действительно виден: поднимается по дереву и смотрит Visibility предков.

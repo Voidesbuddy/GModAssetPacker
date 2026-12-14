@@ -25,7 +25,8 @@ public sealed class ResolvedAsset
         bool isStock,
         Func<Stream> openRead,
         string? matchNote = null,
-        string? actualPath = null)
+        string? actualPath = null,
+        string? identity = null)
     {
         LogicalPath = logicalPath;
         PhysicalPath = physicalPath;
@@ -34,8 +35,19 @@ public sealed class ResolvedAsset
         IsStock = isStock;
         MatchNote = matchNote;
         ActualPath = actualPath;
+        Identity = identity ?? physicalPath;
         _openRead = openRead;
     }
+
+    /// <summary>
+    /// Устойчивый признак самого файла, а не пути, по которому его искали.
+    /// </summary>
+    /// <remarks>
+    /// Один файл может быть найден и по точному пути, и по имени; без такого признака
+    /// он попадал бы в список дважды под разными именами. Для записи внутри архива
+    /// в признак входит и путь архива, и путь записи в нём.
+    /// </remarks>
+    public string Identity { get; }
 
     /// <summary>Путь внутри игры в каноническом виде.</summary>
     public string LogicalPath { get; }

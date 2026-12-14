@@ -11,11 +11,17 @@ namespace GModAssetPacker.Core.Scanners;
 /// <param name="Type">Тип ассета.</param>
 /// <param name="Origin">Из чего извлечена ссылка: VMF или BSP.</param>
 /// <param name="ReferencedBy">Кто ссылается: имя класса сущности, имя лампа или описание узла.</param>
+/// <param name="IsOptional">
+/// Путь проверяется как запасной вариант. Движок ищет текстуру материала сначала относительно
+/// <c>materials/</c>, затем относительно папки самого материала. Здесь помечен второй вариант:
+/// если файла по нему нет, это не потеря, а обычное поведение.
+/// </param>
 public readonly record struct AssetReference(
     string LogicalPath,
     AssetType Type,
     AssetOrigin Origin,
-    string ReferencedBy)
+    string ReferencedBy,
+    bool IsOptional = false)
 {
     /// <summary>
     /// Создаёт ссылку, приводя путь к каноническому виду и отбрасывая пустые значения.
@@ -25,18 +31,20 @@ public readonly record struct AssetReference(
     /// <param name="origin">Источник ссылки.</param>
     /// <param name="referencedBy">Кто ссылается.</param>
     /// <param name="expandRelativeTo">Каталог, относительно которого раскрывать относительный путь (для VMT).</param>
+    /// <param name="isOptional">Путь является запасным вариантом.</param>
     public static AssetReference? Create(
         string? rawPath,
         AssetType type,
         AssetOrigin origin,
         string referencedBy,
-        string? expandRelativeTo = null)
+        string? expandRelativeTo = null,
+        bool isOptional = false)
     {
         var normalized = NormalizePath(rawPath, type, expandRelativeTo);
 
         return string.IsNullOrEmpty(normalized)
             ? null
-            : new AssetReference(normalized, type, origin, referencedBy);
+            : new AssetReference(normalized, type, origin, referencedBy, isOptional);
     }
 
     /// <summary>

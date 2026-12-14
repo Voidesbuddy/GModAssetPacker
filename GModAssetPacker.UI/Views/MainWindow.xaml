@@ -62,6 +62,13 @@
                                Style="{StaticResource MonoTextStyle}"
                                Text="{Binding VersionText, Mode=OneWay}" />
 
+                    <Button Margin="0,0,8,0"
+                            Command="{Binding OpenLogFolderCommand}"
+                            Content="Логи"
+                            MinWidth="0"
+                            Style="{StaticResource GhostButtonStyle}"
+                            ToolTip="Открыть папку с журналами: там пошагово записано всё, что делала программа" />
+
                     <Button Command="{Binding CheckForUpdatesCommand}"
                             Content="Проверить обновления"
                             MinWidth="0"

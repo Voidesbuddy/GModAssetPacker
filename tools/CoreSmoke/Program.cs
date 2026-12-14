@@ -57,6 +57,10 @@ try
     await MultiLibraryAsync();
 
     Console.WriteLine();
+    Console.WriteLine("=== 5e. Части моделей и повреждённые материалы ===");
+    await ModelPartsAsync();
+
+    Console.WriteLine();
     Console.WriteLine("=== 6. Фильтры ===");
     Filters();
 
@@ -348,9 +352,11 @@ async Task ResolverAsync()
 
     var shaderPaths = shader.Select(r => r.LogicalPath).ToList();
     Check(shaderPaths.Contains("materials/mymap/wall_color.vtf"), "относительная ссылка раскрыта от каталога материала");
+    Check(shaderPaths.Contains("materials/wall_color.vtf"), "та же ссылка проверяется и от materials/");
     Check(shaderPaths.Contains("materials/shared/normal.vtf"), "абсолютная ссылка сохранена");
     Check(!shaderPaths.Any(p => p.Contains("env_cubemap", StringComparison.Ordinal)), "env_cubemap не считается текстурой");
-    Equal(2, shader.Count, "зависимостей у обычного шейдера");
+    Check(shader.Where(r => r.ReferencedBy.EndsWith("$basetexture", StringComparison.Ordinal)).All(r => r.ReferencedBy == shader[0].ReferencedBy),
+        "варианты одной ссылки помечены одинаково — по этому признаку сервис выбирает существующий");
 
     // Патч: имя корневого блока — Patch, include лежит прямо в нём.
     var patch = MaterialDependencyScanner.ReadDependencies(
@@ -369,7 +375,7 @@ async Task ResolverAsync()
     var patchPaths = patch.Select(r => r.LogicalPath).ToList();
     Check(patchPaths.Contains("materials/mymap/base.vmt"), "include из Patch");
     Check(patchPaths.Contains("materials/mymap/wall_color.vtf"), "текстура из replace внутри Patch");
-    Equal(2, patch.Count, "зависимостей у патча");
+    Check(patch.Count >= 3, $"у патча есть варианты путей: {patch.Count}");
 }
 
 void Filters()
@@ -978,6 +984,164 @@ async Task MultiLibraryAsync()
         var summary = await new AssetResolutionService(resolverB).ResolveAsync(resolved);
         Equal(0, summary.Missing, "ничего не потеряно при выборе любой из установок");
     }
+
+    void Write(string path, string text)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, text);
+    }
+}
+
+/// <summary>
+/// Проверяет, что к модели подтягиваются её части и что неполный контент попадает в замечания.
+/// </summary>
+/// <remarks>
+/// В консоли Garry's Mod это выглядит как «MDLCache: Failed load of .VVD data» и
+/// «Error Vertex File ... checksum», поэтому модель без частей в игре не работает.
+/// </remarks>
+async Task ModelPartsAsync()
+{
+    var content = Path.Combine(root, "model-parts");
+
+    // Полная модель: mdl + vvd + dx90.vtx + phy.
+    Write(Path.Combine(content, "models", "snow", "fence.mdl"), "MDL");
+    Write(Path.Combine(content, "models", "snow", "fence.vvd"), "VVD");
+    Write(Path.Combine(content, "models", "snow", "fence.dx90.vtx"), "VTX");
+    Write(Path.Combine(content, "models", "snow", "fence.phy"), "PHY");
+
+    // Модель со старым вариантом vtx: dx90 нет, есть обычный.
+    Write(Path.Combine(content, "models", "snow", "toilet.mdl"), "MDL");
+    Write(Path.Combine(content, "models", "snow", "toilet.vvd"), "VVD");
+    Write(Path.Combine(content, "models", "snow", "toilet.vtx"), "VTX");
+
+    // Модель без данных вершин — в игре не загрузится.
+    Write(Path.Combine(content, "models", "snow", "chair.mdl"), "MDL");
+
+    // Материал и повреждённый материал.
+    Write(Path.Combine(content, "materials", "snow", "wall.vmt"),
+        "VertexLitGeneric { \"$basetexture\" \"snow/wall_color\" }");
+    Write(Path.Combine(content, "materials", "snow", "wall_color.vtf"), "VTF");
+    Write(Path.Combine(content, "materials", "snow", "broken.vmt"),
+        "UnLittwotexture, Proxies, (*TextureTransform*),");
+
+    var paths = GameSearchPaths.FromInstallRoot(content);
+    using var resolver = new GamePathResolver(paths);
+
+    var assets = new List<AssetItem>
+    {
+        new() { LogicalPath = "models/snow/fence.mdl", Type = AssetType.Model },
+        new() { LogicalPath = "models/snow/toilet.mdl", Type = AssetType.Model },
+        new() { LogicalPath = "models/snow/chair.mdl", Type = AssetType.Model },
+        new() { LogicalPath = "materials/snow/wall.vmt", Type = AssetType.Material },
+        new() { LogicalPath = "materials/snow/broken.vmt", Type = AssetType.Material },
+    };
+
+    var summary = await new AssetResolutionService(resolver).ResolveAsync(assets);
+    var all = assets.Concat(summary.Dependencies).Select(a => a.LogicalPath).ToHashSet(StringComparer.Ordinal);
+
+    Console.WriteLine($"   проблем: {summary.ProblemList.Count}");
+
+    foreach (var problem in summary.ProblemList)
+    {
+        Console.WriteLine($"     · {problem}");
+    }
+
+    // 1. Части полной модели подтянулись.
+    Check(all.Contains("models/snow/fence.vvd"), "к модели добавлен .vvd");
+    Check(all.Contains("models/snow/fence.dx90.vtx"), "к модели добавлен .dx90.vtx");
+    Check(all.Contains("models/snow/fence.phy"), "к модели добавлен .phy");
+
+    var vvd = summary.Dependencies.First(d => d.LogicalPath == "models/snow/fence.vvd");
+    Check(vvd.Status == AssetStatus.Resolved, "часть модели попадает в упаковку");
+    Check(vvd.SizeBytes == 3, $"размер части модели прочитан: {vvd.SizeBytes}");
+
+    // 2. Старый вариант vtx найден, когда dx90 нет.
+    Check(all.Contains("models/snow/toilet.vtx"), "найден обычный .vtx вместо dx90");
+    Check(!all.Contains("models/snow/toilet.dx90.vtx"), "отсутствующий dx90 не выдуман");
+
+    // 3. Модель без частей попала в замечания, а не прошла молча.
+    Check(!all.Contains("models/snow/chair.vvd"), "отсутствующая часть не добавлена в список");
+    Check(summary.ProblemList.Any(p => p.Contains("chair.mdl", StringComparison.Ordinal) && p.Contains(".vvd", StringComparison.Ordinal)),
+        "модель без .vvd отмечена в замечаниях");
+    Check(summary.ProblemList.Any(p => p.Contains("chair.mdl", StringComparison.Ordinal) && p.Contains(".vtx", StringComparison.Ordinal)),
+        "модель без .vtx отмечена в замечаниях");
+
+    // 4. У обычной модели без .phy замечаний нет.
+    Check(!summary.ProblemList.Any(p => p.Contains("toilet.mdl", StringComparison.Ordinal)),
+        "отсутствие .phy не считается ошибкой");
+
+    // 5. Зависимости материалов по-прежнему работают.
+    Check(all.Contains("materials/snow/wall_color.vtf"), "текстура материала подтянулась");
+
+    // 5b. Из вариантов пути выбирается тот, который существует, а не придуманный.
+    var wallTexture = summary.Dependencies.First(d => d.LogicalPath.EndsWith("wall_color.vtf", StringComparison.Ordinal));
+    Equal("materials/snow/wall_color.vtf", wallTexture.LogicalPath, "выбран путь, который действительно есть");
+    Check(wallTexture.MatchNote is null, "точное совпадение не помечается как найденное по имени");
+
+    // 6. Повреждённый материал отмечен.
+    Check(summary.ProblemList.Any(p => p.Contains("broken.vmt", StringComparison.Ordinal)),
+        "повреждённый материал отмечен в замечаниях");
+    Check(!summary.ProblemList.Any(p => p.Contains("wall.vmt", StringComparison.Ordinal)),
+        "целый материал в замечания не попал");
+
+    // 7. Разбор VMT напрямую.
+    Check(MaterialDependencyScanner.TryReadDependencies(
+            "VertexLitGeneric { \"$basetexture\" \"snow/wall_color\" }", "materials/snow/wall.vmt", out var ok),
+        "целый материал разбирается");
+    Check(ok.Any(r => r.LogicalPath == "materials/snow/wall_color.vtf"),
+        "текстура ищется относительно materials/");
+    Check(ok.Any(r => r.LogicalPath == "materials/snow/snow/wall_color.vtf" && r.IsOptional),
+        "запасной путь относительно папки материала помечен как необязательный");
+
+    Check(!MaterialDependencyScanner.TryReadDependencies(
+            "UnLittwotexture, Proxies, (*TextureTransform*),", "materials/snow/broken.vmt", out _),
+        "повреждённый материал не разбирается");
+
+    // 8. Часть модели берётся из того же контейнера, что и сама модель.
+    //    В аддоне лежит новая версия, в общей папке — старая; должна выбраться новая.
+    var shared = Path.Combine(root, "model-parts-shared");
+    Write(Path.Combine(shared, "models", "dup", "thing.mdl"), "MDL-OLD");
+    Write(Path.Combine(shared, "models", "dup", "thing.vvd"), "VVD-OLD");
+    Write(Path.Combine(shared, "models", "dup", "thing.dx90.vtx"), "VTX-OLD");
+
+    var addon = Path.Combine(root, "model-parts-addon");
+    Write(Path.Combine(addon, "models", "dup", "thing.mdl"), "MDL-NEW");
+    Write(Path.Combine(addon, "models", "dup", "thing.vvd"), "VVD-NEW");
+    Write(Path.Combine(addon, "models", "dup", "thing.dx90.vtx"), "VTX-NEW");
+
+    using var sharedFirst = new GamePathResolver(
+    [
+        new GameSearchPath(shared, "shared", IsStock: false),
+        new GameSearchPath(addon, "addon", IsStock: false),
+    ]);
+
+    // Модель находится первой в общей папке, её части должны быть оттуда же.
+    var dup = new List<AssetItem> { new() { LogicalPath = "models/dup/thing.mdl", Type = AssetType.Model } };
+    var dupSummary = await new AssetResolutionService(sharedFirst).ResolveAsync(dup);
+
+    var dupVvd = dupSummary.Dependencies.First(d => d.LogicalPath == "models/dup/thing.vvd");
+    Equal("shared", dupVvd.Container, "часть модели взята из того же контейнера, что и модель");
+    Check(!dupSummary.ProblemList.Any(p => p.Contains("dup/thing", StringComparison.Ordinal)),
+        "совпадение контейнеров не вызывает замечаний");
+
+    // Если части в контейнере модели нет, берём откуда есть — и предупреждаем.
+    var partial = Path.Combine(root, "model-parts-partial");
+    Write(Path.Combine(partial, "models", "dup2", "thing.mdl"), "MDL-PARTIAL");
+    Write(Path.Combine(partial, "models", "dup2", "thing.dx90.vtx"), "VTX-PARTIAL");
+
+    using var partialFirst = new GamePathResolver(
+    [
+        new GameSearchPath(partial, "partial", IsStock: false),
+        new GameSearchPath(shared, "shared", IsStock: false),
+    ]);
+
+    var partialModel = new List<AssetItem> { new() { LogicalPath = "models/dup2/thing.mdl", Type = AssetType.Model } };
+    var partialSummary = await new AssetResolutionService(partialFirst).ResolveAsync(partialModel);
+
+    var partialVvd = partialSummary.Dependencies.First(d => d.LogicalPath == "models/dup2/thing.vvd");
+    Equal("shared", partialVvd.Container, "недостающая часть взята из другого контейнера");
+    Check(partialSummary.ProblemList.Any(p => p.Contains("dup2/thing.vvd", StringComparison.Ordinal)),
+        "часть из другого контейнера отмечена в замечаниях");
 
     void Write(string path, string text)
     {

@@ -9,7 +9,8 @@ public sealed class IndexedFile
         bool isStock,
         string physicalPath,
         long size,
-        Func<Stream> open)
+        Func<Stream> open,
+        string identity)
     {
         RelativePath = relativePath;
         FileName = System.IO.Path.GetFileName(relativePath);
@@ -18,7 +19,11 @@ public sealed class IndexedFile
         PhysicalPath = physicalPath;
         Size = size;
         Open = open;
+        Identity = identity;
     }
+
+    /// <summary>Устойчивый признак самого файла, а не пути, по которому его искали.</summary>
+    public string Identity { get; }
 
     /// <summary>Путь относительно корня поиска, в нижнем регистре.</summary>
     public string RelativePath { get; }
@@ -72,13 +77,15 @@ public sealed class GameFileIndex
     /// <param name="physicalPath">Файл на диске.</param>
     /// <param name="size">Размер в байтах.</param>
     /// <param name="open">Как открыть содержимое.</param>
+    /// <param name="identity">Признак самого файла; по умолчанию совпадает с путём на диске.</param>
     public void Add(
         string relativePath,
         string container,
         bool isStock,
         string physicalPath,
         long size,
-        Func<Stream> open)
+        Func<Stream> open,
+        string? identity = null)
     {
         var key = Normalize(relativePath);
 
@@ -100,7 +107,7 @@ public sealed class GameFileIndex
             _byName.Add(fileName, list);
         }
 
-        list.Add(new IndexedFile(key, container, isStock, physicalPath, size, open));
+        list.Add(new IndexedFile(key, container, isStock, physicalPath, size, open, identity ?? physicalPath));
         FileCount++;
     }
 

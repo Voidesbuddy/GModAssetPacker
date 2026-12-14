@@ -42,14 +42,38 @@ public static class MaterialDependencyScanner
         string vmtText,
         string vmtLogicalPath,
         AssetOrigin origin = AssetOrigin.Vmf)
+        => TryReadDependencies(vmtText, vmtLogicalPath, out var references, origin) ? references : [];
+
+    /// <summary>
+    /// Читает зависимости материала и сообщает, разобрался ли файл.
+    /// </summary>
+    /// <remarks>
+    /// Повреждённый <c>.vmt</c> движок не читает и пишет в консоль
+    /// <c>KeyValues Error: RecursiveLoadFromBuffer</c>. Такие файлы нужно показывать
+    /// пользователю: снаружи они выглядят нормально, но материал в игре не работает.
+    /// </remarks>
+    /// <param name="vmtText">Содержимое <c>.vmt</c>.</param>
+    /// <param name="vmtLogicalPath">Путь материала внутри игры.</param>
+    /// <param name="references">Найденные зависимости.</param>
+    /// <param name="origin">Источник для записи в отчёт.</param>
+    /// <returns><see langword="false"/>, если файл повреждён.</returns>
+    public static bool TryReadDependencies(
+        string vmtText,
+        string vmtLogicalPath,
+        out IReadOnlyList<AssetReference> references,
+        AssetOrigin origin = AssetOrigin.Vmf)
     {
+        references = [];
+
         if (string.IsNullOrWhiteSpace(vmtText))
         {
-            return [];
+            // Пустой файл тоже не материал, но и разбирать в нём нечего.
+            return true;
         }
 
         var relativeDirectory = GetRelativeMaterialDirectory(vmtLogicalPath);
-        var references = new List<AssetReference>();
+        var parentDirectory = GetParentDirectory(relativeDirectory);
+        var found = new List<AssetReference>();
 
         try
         {
@@ -57,25 +81,29 @@ public static class MaterialDependencyScanner
             var serializer = KVSerializer.Create(KVSerializationFormat.KeyValues1Text);
             KVDocument document = serializer.Deserialize(stream, KVSerializerOptions.DefaultOptions);
 
-            Collect(document.Root, blockName: document.Name, relativeDirectory, vmtLogicalPath, origin, references, depth: 0);
+            Collect(document.Root, blockName: document.Name, relativeDirectory, parentDirectory, vmtLogicalPath, origin, found, depth: 0);
         }
         catch (KeyValueException)
         {
-            // Битый VMT — не повод прерывать упаковку: материал просто останется без зависимостей.
+            // Такой материал движок тоже не прочитает: сообщаем наверх, а не молчим.
+            return false;
         }
 
         // Один и тот же файл часто указан несколько раз ($basetexture в Patch и в шейдере);
         // в списке зависимостей он нужен один раз.
-        return references
+        references = found
             .GroupBy(static r => r.LogicalPath, StringComparer.Ordinal)
             .Select(static group => group.First())
             .ToList();
+
+        return true;
     }
 
     private static void Collect(
         KVObject node,
         string? blockName,
         string relativeDirectory,
+        string parentDirectory,
         string vmtLogicalPath,
         AssetOrigin origin,
         List<AssetReference> references,
@@ -96,7 +124,7 @@ public static class MaterialDependencyScanner
 
             if (child.Count > 0)
             {
-                Collect(child, key, relativeDirectory, vmtLogicalPath, origin, references, depth + 1);
+                Collect(child, key, relativeDirectory, parentDirectory, vmtLogicalPath, origin, references, depth + 1);
                 continue;
             }
 
@@ -106,17 +134,11 @@ public static class MaterialDependencyScanner
                 && blockName.Equals("Patch", StringComparison.OrdinalIgnoreCase)
                 && key.Equals("include", StringComparison.OrdinalIgnoreCase))
             {
-                var baseMaterial = AssetReference.Create(
-                    child.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    AssetType.Material,
-                    origin,
-                    $"{vmtLogicalPath}:Patch.include",
-                    expandRelativeTo: relativeDirectory);
+                var value = child.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
-                if (baseMaterial is not null)
-                {
-                    references.Add(baseMaterial.Value);
-                }
+                AddCandidates(
+                    value, AssetType.Material, origin, $"{vmtLogicalPath}:Patch.include",
+                    relativeDirectory, parentDirectory, references);
 
                 continue;
             }
@@ -126,24 +148,61 @@ public static class MaterialDependencyScanner
                 continue;
             }
 
-            var value = child.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            if (string.IsNullOrWhiteSpace(value) || IgnoredValues.Contains(value) || value.StartsWith('$'))
+            var textureValue = child.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (string.IsNullOrWhiteSpace(textureValue) || IgnoredValues.Contains(textureValue) || textureValue.StartsWith('$'))
             {
                 continue;
             }
 
-            var texture = AssetReference.Create(
-                value,
-                AssetType.Texture,
-                origin,
-                $"{vmtLogicalPath}:{key}",
-                expandRelativeTo: relativeDirectory);
+            AddCandidates(
+                textureValue, AssetType.Texture, origin, $"{vmtLogicalPath}:{key}",
+                relativeDirectory, parentDirectory, references);
+        }
+    }
 
-            if (texture is not null)
+    /// <summary>
+    /// Добавляет возможные пути к файлу.
+    /// </summary>
+    /// <remarks>
+    /// Движок ищет текстуру материала в нескольких местах: сначала относительно <c>materials/</c>,
+    /// затем относительно папки самого материала, а для вложенных папок — относительно родительской.
+    /// Поэтому кандидатов несколько, и только первый считается обязательным: остальные это
+    /// запасные варианты, и их отсутствие не является потерей.
+    /// </remarks>
+    private static void AddCandidates(
+        string value,
+        AssetType type,
+        AssetOrigin origin,
+        string referencedBy,
+        string relativeDirectory,
+        string parentDirectory,
+        List<AssetReference> references)
+    {
+        Add(value, type, origin, referencedBy, expandRelativeTo: null, isOptional: false);
+        Add(value, type, origin, referencedBy, expandRelativeTo: relativeDirectory, isOptional: true);
+
+        if (parentDirectory.Length > 0 && !parentDirectory.Equals(relativeDirectory, StringComparison.Ordinal))
+        {
+            Add(value, type, origin, referencedBy, expandRelativeTo: parentDirectory, isOptional: true);
+        }
+
+        void Add(string raw, AssetType assetType, AssetOrigin assetOrigin, string referrer, string? expandRelativeTo, bool isOptional)
+        {
+            var reference = AssetReference.Create(raw, assetType, assetOrigin, referrer, expandRelativeTo, isOptional);
+
+            if (reference is not null)
             {
-                references.Add(texture.Value);
+                references.Add(reference.Value);
             }
         }
+    }
+
+    /// <summary>Родительский каталог относительно <c>materials/</c>.</summary>
+    private static string GetParentDirectory(string relativeDirectory)
+    {
+        var lastSlash = relativeDirectory.LastIndexOf('/');
+
+        return lastSlash <= 0 ? string.Empty : relativeDirectory[..lastSlash];
     }
 
     /// <summary>

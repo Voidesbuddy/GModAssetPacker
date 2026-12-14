@@ -264,6 +264,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             SourcePath = picked;
             StatusText = $"Источник: {picked}";
+            AppLog.Info($"Выбран исходник карты: {picked}");
+        }
+        else
+        {
+            AppLog.Info("Выбор исходника карты отменён.");
         }
     }
 
@@ -277,6 +282,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             GamePath = picked;
             ResetResolver();
             StatusText = $"Игра: {picked}";
+            AppLog.Info($"Выбрана папка игры: {picked}");
+        }
+        else
+        {
+            AppLog.Info("Выбор папки игры отменён.");
         }
     }
 
@@ -289,12 +299,33 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             OutputPath = picked;
             StatusText = $"Папка результата: {picked}";
+            AppLog.Info($"Выбрана папка результата: {picked}");
+        }
+        else
+        {
+            AppLog.Info("Выбор папки результата отменён.");
         }
     }
 
     /// <summary>Показать папку результата в проводнике.</summary>
     [RelayCommand(CanExecute = nameof(HasOutputPath))]
     private void RevealOutput() => _shell.RevealInExplorer(OutputPath);
+
+    /// <summary>Открывает папку с журналами в проводнике.</summary>
+    [RelayCommand]
+    private void OpenLogFolder()
+    {
+        var directory = AppLog.LogDirectory;
+
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            StatusText = "Журнал ещё не создан.";
+            return;
+        }
+
+        _shell.RevealInExplorer(directory);
+        StatusText = $"Журналы: {directory}";
+    }
 
     /// <summary>Добавить папку с контентом, если автоматический поиск её не находит.</summary>
     [RelayCommand]
@@ -348,6 +379,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         ProgressIsIndeterminate = true;
         Warnings.Clear();
 
+        AppLog.Section("Сканирование");
+        AppLog.Info($"Исходник карты: {SourcePath}");
+        AppLog.Info($"Папка игры: {(string.IsNullOrWhiteSpace(GamePath) ? "не указана" : GamePath)}");
+        AppLog.Info($"Способ упаковки: {Target.ToDisplayName()}");
+        AppLog.Info($"Папки, указанные вручную: {(ExtraFolders.Count == 0 ? "нет" : string.Join(", ", ExtraFolders))}");
+
         try
         {
             var progress = new Progress<ScanProgress>(OnProgress);
@@ -367,17 +404,39 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             OnPropertyChanged(nameof(HasWarnings));
 
+            AppLog.Info($"Разобрано: сущностей {outcome.Result.EntityCount}, граней {outcome.Result.BrushFaceCount}, "
+                        + $"уникальных ассетов {outcome.Assets.Count}.");
+
+            AppLog.Section("Ссылки, найденные в карте");
+
+            foreach (var asset in outcome.Assets)
+            {
+                AppLog.Detail($"{asset.TypeCode,-5} {asset.LogicalPath}  ← {string.Join(", ", asset.ReferencedBy)}");
+            }
+
+            foreach (var warning in outcome.Result.Warnings)
+            {
+                AppLog.Warn($"Разбор карты: {warning}");
+            }
+
             StatusText = $"Разобрано: сущностей {outcome.Result.EntityCount}, граней {outcome.Result.BrushFaceCount}, "
                          + $"уникальных ассетов {outcome.Assets.Count}.";
 
             if (outcome.Result.EmbeddedFiles.Count > 0)
             {
                 Warnings.Add($"В карте уже есть упакованные файлы: {outcome.Result.EmbeddedFiles.Count}.");
+                AppLog.Info($"В карте уже упаковано файлов: {outcome.Result.EmbeddedFiles.Count}.");
+
+                foreach (var embedded in outcome.Result.EmbeddedFiles)
+                {
+                    AppLog.Detail($"уже в карте: {embedded}");
+                }
             }
 
             if (string.IsNullOrWhiteSpace(GamePath))
             {
                 StatusText += " Укажите папку Garry's Mod, чтобы проверить наличие файлов.";
+                AppLog.Warn("Папка игры не указана — поиск файлов пропущен.");
                 return;
             }
 
@@ -386,12 +445,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         catch (OperationCanceledException)
         {
             StatusText = "Операция отменена.";
+            AppLog.Warn("Сканирование отменено пользователем.");
         }
         catch (Exception ex)
         {
             StatusText = $"Ошибка: {ex.Message}";
             Warnings.Add(ex.Message);
             OnPropertyChanged(nameof(HasWarnings));
+            AppLog.Error("Ошибка при сканировании", ex);
         }
         finally
         {
@@ -401,6 +462,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _cts?.Dispose();
             _cts = null;
             RefreshCounters();
+            AppLog.Info("Сканирование завершено.");
         }
     }
 
@@ -422,10 +484,23 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             var sources = BuildPackSources();
 
+            AppLog.Section("Упаковка");
+            AppLog.Info($"Способ: {Target.ToDisplayName()}");
+            AppLog.Info($"Файлов к записи: {sources.Count}");
+            AppLog.Info(Target == PackTarget.AddonFolder
+                ? $"Папка результата: {OutputPath}"
+                : $"Карта: {SourcePath} → {ResolveBspOutputPath()}");
+
             if (sources.Count == 0)
             {
                 StatusText = "Нечего упаковывать: нет найденных файлов, подходящих под фильтры.";
+                AppLog.Warn("Нечего упаковывать: нет найденных файлов, подходящих под фильтры.");
                 return;
+            }
+
+            foreach (var source in sources)
+            {
+                AppLog.Detail($"к записи: {source.Asset.LogicalPath}");
             }
 
             var progress = new Progress<PackProgress>(OnPackProgress);
@@ -436,9 +511,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             foreach (var warning in result.Warnings)
             {
                 Warnings.Add(warning);
+                AppLog.Warn($"Упаковка: {warning}");
             }
 
             OnPropertyChanged(nameof(HasWarnings));
+
+            AppLog.Section("Итог упаковки");
+            AppLog.Info(result.Summary);
+            AppLog.Info($"Результат: {result.OutputPath}");
+
+            foreach (var file in result.WrittenFiles)
+            {
+                AppLog.Detail($"записан: {file}");
+            }
 
             StatusText = $"Упаковка завершена. {result.Summary}";
             if (result.FailedCount > 0)
@@ -454,12 +539,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         catch (OperationCanceledException)
         {
             StatusText = "Упаковка отменена.";
+            AppLog.Warn("Упаковка отменена пользователем.");
         }
         catch (Exception ex)
         {
             StatusText = $"Ошибка упаковки: {ex.Message}";
             Warnings.Add(ex.Message);
             OnPropertyChanged(nameof(HasWarnings));
+            AppLog.Error("Ошибка упаковки", ex);
         }
         finally
         {
@@ -515,11 +602,61 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     //  ===========================  Внутреннее  ===========================
 
+    /// <summary>Пишет в журнал, что нашлось, а что нет — построчно по каждому ассету.</summary>
+    private void LogResolution(ResolutionSummary summary)
+    {
+        AppLog.Section("Результат поиска файлов");
+        AppLog.Info($"Найдено: {summary.Resolved}, стандартных: {summary.Stock}, отсутствуют: {summary.Missing}, "
+                    + $"из них по имени: {summary.NameMatched}.");
+        AppLog.Info($"Ассетов в списке всего: {Assets.Count}, к упаковке: {PackableCount}.");
+
+        foreach (var source in _resolver?.DescribeSources() ?? [])
+        {
+            AppLog.Detail($"источник: {source}");
+        }
+
+        AppLog.Section("Построчно по ассетам");
+
+        foreach (var asset in Assets)
+        {
+            var where = asset.SourceFile is { Length: > 0 } file
+                ? $" → {file}"
+                : string.Empty;
+
+            var note = asset.MatchNote is { Length: > 0 } ? $" ({asset.MatchNote})" : string.Empty;
+
+            AppLog.Detail($"{asset.StatusText,-12} {asset.TypeCode,-5} {asset.LogicalPath}{note}{where}");
+        }
+
+        if (summary.ProblemList.Count > 0)
+        {
+            AppLog.Section("Из-за чего контент может не работать");
+
+            foreach (var problem in summary.ProblemList)
+            {
+                AppLog.Warn(problem);
+            }
+        }
+    }
+
     /// <summary>Второй проход: поиск файлов и раскрытие зависимостей материалов.</summary>
     private async Task ResolveAssetsAsync(IProgress<ScanProgress> progress, CancellationToken token)
     {
         var discovery = GameSearchPaths.Discover(GamePath, ExtraFolders);
         var searchPaths = discovery.Paths;
+
+        AppLog.Section("Где искали");
+        AppLog.Info($"Найдено мест поиска: {searchPaths.Count}");
+
+        foreach (var note in discovery.Notes)
+        {
+            AppLog.Info($"пояснение: {note}");
+        }
+
+        foreach (var warning in discovery.Warnings)
+        {
+            AppLog.Warn(warning);
+        }
 
         // Предупреждения видно сразу: чаще всего именно в них причина, почему ассеты не нашлись.
         foreach (var warning in discovery.Warnings)
@@ -571,6 +708,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             await Task.Run(() => _resolver.BuildIndex(progress, token), token).ConfigureAwait(true);
 
+            AppLog.Info($"Индекс по именам файлов: {_resolver.IndexedFileCount} записей.");
+
             if (_resolver.IndexedFileCount > 0)
             {
                 SearchSources.Add($"Индекс имён: {_resolver.IndexedFileCount} файлов.");
@@ -585,6 +724,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             Assets.Add(dependency);
         }
+
+        // То, из-за чего контент не заработает в игре, показываем сразу: модель без данных вершин
+        // или повреждённый материал снаружи выглядят нормально.
+        foreach (var problem in summary.ProblemList)
+        {
+            Warnings.Add(problem);
+        }
+
+        if (summary.ProblemList.Count > 0)
+        {
+            OnPropertyChanged(nameof(HasWarnings));
+        }
+
+        LogResolution(summary);
 
         await Task.Run(
             () => _resolver.PreloadArchives(),
@@ -785,10 +938,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         try
         {
+            AppLog.Info("Проверка обновлений на GitHub…");
+
             var result = await _updateChecker.CheckAsync(cancellationToken).ConfigureAwait(true);
+
+            AppLog.Info($"Проверка обновлений: {result.Status}. {result.Message}");
 
             _pendingRelease = result.Release;
             UpdateAvailable = result.HasUpdate;
+
+            if (result.Release is { } found)
+            {
+                AppLog.Info($"Релиз: {found.TagName}, архив: {found.AssetName} ({found.SizeText}), "
+                            + $"ссылка: {found.DownloadUrl}");
+            }
 
             switch (result.Status)
             {
@@ -849,6 +1012,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         UpdateNoticeMessage = "Скачиваем архив…";
         UpdateProgress = 0;
 
+        AppLog.Section("Установка обновления");
+        AppLog.Info($"Новая версия: {_pendingRelease.TagName}, архив: {_pendingRelease.AssetName}");
+
         try
         {
             var progress = new Progress<double>(value =>
@@ -861,6 +1027,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 .DownloadAsync(_pendingRelease, UpdateInstaller.DefaultDownloadDirectory, progress, cancellationToken)
                 .ConfigureAwait(true);
 
+            AppLog.Info($"Архив скачан: {archive}");
+
             UpdateNoticeTitle = "Установка";
             UpdateNoticeMessage = "Распаковываем…";
 
@@ -868,6 +1036,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             var newExecutable = await Task
                 .Run(() => UpdateInstaller.Extract(archive, updateDirectory), cancellationToken)
                 .ConfigureAwait(true);
+
+            AppLog.Info($"Распаковано в: {updateDirectory}");
+            AppLog.Info($"Новый файл программы: {newExecutable}");
 
             var currentExecutable = Environment.ProcessPath;
 
@@ -884,6 +1055,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     RestartApplication: true,
                     FallbackDirectory: UpdateInstaller.DefaultDownloadDirectory),
                 updateDirectory);
+
+            AppLog.Info($"Скрипт замены: {script}");
+            AppLog.Info($"Заменяемый файл: {currentExecutable}, идентификатор процесса: {Environment.ProcessId}");
 
             UpdateNoticeTitle = "Почти готово";
             UpdateNoticeMessage = "Программа закроется, заменит файл и запустится заново.";
@@ -906,6 +1080,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             UpdateNoticeKind = NoticeKind.Error;
             UpdateNoticeTitle = "Не удалось обновиться";
             UpdateNoticeMessage = ex.Message;
+            AppLog.Error("Ошибка установки обновления", ex);
         }
         finally
         {

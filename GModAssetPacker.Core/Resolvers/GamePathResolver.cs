@@ -13,7 +13,12 @@ public interface IGamePathResolver : IGameContentProbe
     int ArchiveCount { get; }
 
     /// <summary>Находит ассет по пути внутри игры. <see langword="null"/> — файла нет нигде.</summary>
-    ResolvedAsset? Resolve(string logicalPath);
+    /// <param name="logicalPath">Путь внутри игры.</param>
+    /// <param name="preferredContainer">
+    /// Контейнер, который нужно проверить первым. Нужен для частей моделей: <c>.mdl</c>, <c>.vvd</c>
+    /// и <c>.vtx</c> должны быть из одного источника, иначе версии не совпадут.
+    /// </param>
+    ResolvedAsset? Resolve(string logicalPath, string? preferredContainer = null);
 }
 
 /// <summary>
@@ -190,7 +195,8 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
                 isStock: false,
                 path,
                 new FileInfo(path).Length,
-                () => new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024));
+                () => new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024),
+                identity: path);
         }
 
         // Архивы рядом с файлами: VPK базовой игры и GMA аддонов.
@@ -241,7 +247,8 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
                 root.Path.IsStock,
                 container.FilePath,
                 size,
-                () => archive.OpenRead(key));
+                () => archive.OpenRead(key),
+                identity: $"{container.FilePath}#{key}");
         }
     }
 
@@ -323,7 +330,7 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
             : VpkArchive.Open(filePath);
 
     /// <inheritdoc />
-    public ResolvedAsset? Resolve(string logicalPath)
+    public ResolvedAsset? Resolve(string logicalPath, string? preferredContainer = null)
     {
         if (string.IsNullOrWhiteSpace(logicalPath))
         {
@@ -331,6 +338,14 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
         }
 
         var key = logicalPath.Replace('\\', '/').TrimStart('/').ToLowerInvariant();
+
+        // Сначала пробуем тот же контейнер, что и у основного файла: части одной модели
+        // должны быть из одной версии, иначе движок отвергает модель по контрольной сумме.
+        if (preferredContainer is not null
+            && ResolveInContainer(key, preferredContainer) is { } sameContainer)
+        {
+            return sameContainer;
+        }
 
         var exact = ResolveCore(key);
 
@@ -340,6 +355,59 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
         }
 
         return _searchByName ? ResolveByName(key) : null;
+    }
+
+    /// <summary>Ищет файл только в указанном контейнере.</summary>
+    private ResolvedAsset? ResolveInContainer(string key, string containerLabel)
+    {
+        foreach (var root in _roots)
+        {
+            if (root.Path.Label.Equals(containerLabel, StringComparison.OrdinalIgnoreCase))
+            {
+                var loose = root.FindLooseFile(key);
+
+                if (loose is not null)
+                {
+                    var size = new FileInfo(loose).Length;
+
+                    return new ResolvedAsset(
+                        key, loose, root.Path.Label, size, isStock: false,
+                        () => new FileStream(loose, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024),
+                        identity: loose);
+                }
+            }
+
+            for (var i = 0; i < root.ArchivePaths.Length; i++)
+            {
+                var label = $"{root.Path.Label}/{Path.GetFileName(root.ArchivePaths[i])}";
+
+                if (!label.Equals(containerLabel, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                IAssetArchive container;
+
+                try
+                {
+                    container = root.Archives[i].Value;
+                }
+                catch (Exception ex) when (ex is InvalidDataException or IOException)
+                {
+                    continue;
+                }
+
+                if (container.TryGetSize(key, out var size))
+                {
+                    return new ResolvedAsset(
+                        key, container.FilePath, label, size, root.Path.IsStock,
+                        () => container.OpenRead(key),
+                        identity: $"{container.FilePath}#{key}");
+                }
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -378,7 +446,8 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
             match.IsStock,
             match.Open,
             note,
-            match.RelativePath);
+            match.RelativePath,
+            match.Identity);
     }
 
     private ResolvedAsset? ResolveCore(string key)
@@ -397,7 +466,8 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
                     root.Path.Label,
                     size,
                     isStock: false,
-                    () => new FileStream(loose, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024));
+                    () => new FileStream(loose, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024),
+                    identity: loose);
             }
 
             foreach (var archive in root.Archives)
@@ -427,7 +497,8 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
                     containerLabel,
                     size,
                     isStock: root.Path.IsStock,
-                    () => container.OpenRead(key));
+                    () => container.OpenRead(key),
+                    identity: $"{container.FilePath}#{key}");
             }
         }
 
@@ -471,24 +542,29 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
 
             if (File.Exists(path.Root))
             {
-                var file = path.Root;
-                Archives = [new Lazy<IAssetArchive>(() => OpenArchive(file))];
+                ArchivePaths = [path.Root];
                 return;
             }
 
             // VPK: оглавление лежит в *_dir.vpk, тома pak01_000.vpk подхватываются при чтении.
             // GMA: архив аддона мастерской.
-            Archives = VpkArchive.FindArchives(path.Root)
-                .Select(static p => new Lazy<IAssetArchive>(() => VpkArchive.Open(p)))
-                .Concat(GmaArchive.FindArchives(path.Root, maxDepth: 1)
-                    .Select(static p => new Lazy<IAssetArchive>(() => GmaArchive.Open(p))))
+            ArchivePaths = VpkArchive.FindArchives(path.Root)
+                .Concat(GmaArchive.FindArchives(path.Root, maxDepth: 1))
                 .ToArray();
         }
 
         public GameSearchPath Path { get; }
 
+        /// <summary>Пути архивов. Нужны, чтобы узнать подпись контейнера до его открытия.</summary>
+        public string[] ArchivePaths { get; }
+
         /// <summary>Ленивые обёртки над архивами: файл открывается при первом обращении.</summary>
-        public Lazy<IAssetArchive>[] Archives { get; }
+        public Lazy<IAssetArchive>[] Archives
+            => _archives ??= ArchivePaths
+                .Select(static p => new Lazy<IAssetArchive>(() => OpenArchive(p)))
+                .ToArray();
+
+        private Lazy<IAssetArchive>[]? _archives;
 
         /// <summary>Ищет файл в россыпи. <c>File.Exists</c> на Windows не учитывает регистр — это и нужно.</summary>
         public string? FindLooseFile(string logicalPath)
@@ -513,7 +589,12 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
 
         public void Dispose()
         {
-            foreach (var archive in Archives)
+            if (_archives is null)
+            {
+                return;
+            }
+
+            foreach (var archive in _archives)
             {
                 if (archive.IsValueCreated)
                 {

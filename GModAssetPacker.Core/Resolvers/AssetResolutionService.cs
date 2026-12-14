@@ -8,35 +8,56 @@ namespace GModAssetPacker.Core.Resolvers;
 /// <param name="Resolved">Найдено в кастомном контенте — можно упаковывать.</param>
 /// <param name="Stock">Найдено в стандартном контенте игры — упаковывать не нужно.</param>
 /// <param name="Missing">Не найдено нигде.</param>
-/// <param name="Dependencies">Ассеты, добавленные как зависимости материалов (текстуры, base-материалы).</param>
+/// <param name="Dependencies">Ассеты, добавленные как зависимости материалов и части моделей.</param>
 /// <param name="NameMatched">
 /// Сколько файлов нашлось по имени, а не по точному пути из карты: раскладка папок отличалась.
+/// </param>
+/// <param name="Problems">
+/// То, из-за чего контент будет работать не полностью: модель без данных вершин,
+/// неразбираемый материал, часть модели из другой версии.
 /// </param>
 public readonly record struct ResolutionSummary(
     int Resolved,
     int Stock,
     int Missing,
     IReadOnlyList<AssetItem> Dependencies,
-    int NameMatched = 0)
+    int NameMatched = 0,
+    IReadOnlyList<string>? Problems = null)
 {
     /// <summary>Всего обработано.</summary>
     public int Total => Resolved + Stock + Missing;
+
+    /// <summary>Замечания о неполном контенте.</summary>
+    public IReadOnlyList<string> ProblemList => Problems ?? [];
 }
 
 /// <summary>
-/// Находит файлы для списка ассетов и попутно раскрывает зависимости материалов.
+/// Находит файлы для списка ассетов и попутно раскрывает зависимости.
 /// </summary>
 /// <remarks>
+/// <para>
 /// Материал без текстуры бесполезен, поэтому после поиска <c>.vmt</c> читается его содержимое
-/// и в список добавляются <c>.vtf</c>. Поиск идёт в ширину: найденная текстура тоже проверяется,
-/// хотя собственных зависимостей у неё уже нет.
+/// и в список добавляются <c>.vtf</c>.
+/// </para>
+/// <para>
+/// Модель состоит из нескольких файлов: <c>.mdl</c> описывает её, <c>.vvd</c> хранит данные
+/// вершин, <c>.vtx</c> — оптимизированные списки треугольников. Без них движок пишет
+/// «Failed load of .VVD data» и не создаёт физический объект. Поэтому части модели
+/// подтягиваются к найденному <c>.mdl</c> из того же контейнера, иначе версии разойдутся.
+/// </para>
 /// </remarks>
 public sealed class AssetResolutionService(IGamePathResolver resolver, bool resolveMaterialDependencies = true)
 {
     private const int ProgressInterval = 25;
+    private const int MaxProblems = 40;
+
+    private readonly List<string> _problems = [];
 
     /// <summary>Резолвер, которым пользуется сервис.</summary>
     public IGamePathResolver Resolver { get; } = resolver ?? throw new ArgumentNullException(nameof(resolver));
+
+    /// <summary>Искать части моделей (<c>.vvd</c>, <c>.vtx</c>, <c>.phy</c>).</summary>
+    public bool ResolveModelParts { get; init; } = true;
 
     /// <summary>
     /// Проставляет статусы и пути всем ассетам списка и возвращает найденные зависимости.
@@ -50,6 +71,8 @@ public sealed class AssetResolutionService(IGamePathResolver resolver, bool reso
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(assets);
+
+        _problems.Clear();
 
         var queue = new Queue<AssetItem>(assets);
         var known = assets.Select(static a => a.LogicalPath).ToHashSet(StringComparer.Ordinal);
@@ -81,11 +104,7 @@ public sealed class AssetResolutionService(IGamePathResolver resolver, bool reso
             }
             else
             {
-                asset.SourceFile = match.PhysicalPath;
-                asset.SizeBytes = match.Size;
-                asset.Container = match.Container;
-                asset.MatchNote = match.MatchNote;
-                asset.ActualPath = match.ActualPath;
+                ApplyMatch(asset, match);
 
                 if (match.MatchNote is not null)
                 {
@@ -104,24 +123,53 @@ public sealed class AssetResolutionService(IGamePathResolver resolver, bool reso
 
                     if (resolveMaterialDependencies && asset.Type == AssetType.Material)
                     {
-                        foreach (var dependency in await ReadMaterialDependenciesAsync(match, cancellationToken).ConfigureAwait(false))
+                        var references = await ReadMaterialDependenciesAsync(asset, match, cancellationToken).ConfigureAwait(false);
+
+                        // У одной ссылки из VMT бывает несколько возможных путей: движок ищет
+                        // текстуру и относительно materials/, и относительно папки материала.
+                        // Выбираем тот вариант, который существует на самом деле.
+                        foreach (var group in references.GroupBy(static r => r.ReferencedBy, StringComparer.Ordinal))
                         {
-                            if (!known.Add(dependency.LogicalPath))
+                            var chosen = PickBestMatch(group);
+
+                            if (chosen is null || !known.Add(chosen.Value.LogicalPath))
                             {
                                 continue;
                             }
 
                             var item = new AssetItem
                             {
-                                LogicalPath = dependency.LogicalPath,
-                                Type = dependency.Type,
+                                LogicalPath = chosen.Value.LogicalPath,
+                                Type = chosen.Value.Type,
                                 Origin = asset.Origin,
-                                ReferencedBy = [dependency.ReferencedBy],
+                                ReferencedBy = [chosen.Value.ReferencedBy],
                             };
 
                             dependencies.Add(item);
                             queue.Enqueue(item);
                             total++;
+                        }
+                    }
+
+                    if (ResolveModelParts && asset.Type == AssetType.Model)
+                    {
+                        foreach (var part in await ReadModelPartsAsync(asset, match, cancellationToken).ConfigureAwait(false))
+                        {
+                            if (!known.Add(part.LogicalPath))
+                            {
+                                continue;
+                            }
+
+                            if (part.Status == AssetStatus.Resolved)
+                            {
+                                resolved++;
+                            }
+                            else
+                            {
+                                stock++;
+                            }
+
+                            dependencies.Add(part);
                         }
                     }
                 }
@@ -133,30 +181,181 @@ public sealed class AssetResolutionService(IGamePathResolver resolver, bool reso
             }
         }
 
-        return new ResolutionSummary(resolved, stock, missing, dependencies, nameMatched);
+        return new ResolutionSummary(resolved, stock, missing, dependencies, nameMatched, _problems.ToArray());
     }
 
-    /// <summary>Читает зависимости найденного материала.</summary>
-    private static async Task<IReadOnlyList<AssetReference>> ReadMaterialDependenciesAsync(
+    /// <summary>Переносит результат поиска в модель ассета.</summary>
+    private static void ApplyMatch(AssetItem asset, ResolvedAsset match)
+    {
+        asset.SourceFile = match.PhysicalPath;
+        asset.SizeBytes = match.Size;
+        asset.Container = match.Container;
+        asset.MatchNote = match.MatchNote;
+        asset.ActualPath = match.ActualPath;
+    }
+
+    /// <summary>
+    /// Выбирает из вариантов одной ссылки тот, что действительно существует.
+    /// </summary>
+    /// <remarks>
+    /// Точное совпадение пути предпочтительнее найденного по имени: файл нужно упаковать там,
+    /// где он лежит, а не там, где его предполагает карта. Если точного варианта нет,
+    /// подойдёт и найденный по имени — тогда в колонке «Источник» будет пометка об этом.
+    /// </remarks>
+    private AssetReference? PickBestMatch(IEnumerable<AssetReference> candidates)
+    {
+        AssetReference? byName = null;
+
+        foreach (var candidate in candidates)
+        {
+            var match = Resolver.Resolve(candidate.LogicalPath);
+
+            if (match is null)
+            {
+                continue;
+            }
+
+            if (match.MatchNote is null)
+            {
+                return candidate;
+            }
+
+            byName ??= candidate;
+        }
+
+        return byName;
+    }
+
+    /// <summary>
+    /// Добавляет части модели: <c>.vvd</c>, <c>.vtx</c> и, если есть, <c>.phy</c> и <c>.ani</c>.
+    /// </summary>
+    /// <remarks>
+    /// <c>.vvd</c> и <c>.vtx</c> обязательны — без них модель не загрузится. <c>.phy</c> есть
+    /// только у моделей с физикой, <c>.ani</c> — у моделей с внешней анимацией, поэтому их
+    /// отсутствие не считается ошибкой.
+    /// </remarks>
+    private async Task<List<AssetItem>> ReadModelPartsAsync(
+        AssetItem model,
+        ResolvedAsset resolved,
+        CancellationToken cancellationToken)
+    {
+        var parts = new List<AssetItem>();
+        var basePath = model.LogicalPath[..^Path.GetExtension(model.LogicalPath).Length];
+
+        // .vtx бывает двух видов: dx90 у современных компиляций, обычный у старых.
+        var vertexVariant = await TryAddPartAsync(model, basePath + ".dx90.vtx", resolved, required: false, parts, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!vertexVariant)
+        {
+            await TryAddPartAsync(model, basePath + ".vtx", resolved, required: true, parts, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        await TryAddPartAsync(model, basePath + ".vvd", resolved, required: true, parts, cancellationToken)
+            .ConfigureAwait(false);
+
+        await TryAddPartAsync(model, basePath + ".phy", resolved, required: false, parts, cancellationToken)
+            .ConfigureAwait(false);
+
+        await TryAddPartAsync(model, basePath + ".ani", resolved, required: false, parts, cancellationToken)
+            .ConfigureAwait(false);
+
+        return parts;
+    }
+
+    /// <summary>Ищет одну часть модели и добавляет её в список.</summary>
+    /// <returns>Часть найдена.</returns>
+    private async Task<bool> TryAddPartAsync(
+        AssetItem model,
+        string partPath,
+        ResolvedAsset modelResolved,
+        bool required,
+        List<AssetItem> parts,
+        CancellationToken cancellationToken)
+    {
+        // Части ищем в том же контейнере, что и саму модель: иначе версии разойдутся
+        // и движок отвергнет модель по контрольной сумме.
+        var match = await Task
+            .Run(() => Resolver.Resolve(partPath, modelResolved.Container), cancellationToken)
+            .ConfigureAwait(false);
+
+        if (match is null)
+        {
+            if (required)
+            {
+                AddProblem($"{model.LogicalPath}: нет файла {Path.GetFileName(partPath)} — модель не загрузится");
+            }
+
+            return false;
+        }
+
+        var part = new AssetItem
+        {
+            LogicalPath = partPath,
+            Type = AssetType.Model,
+            Origin = model.Origin,
+            ReferencedBy = [model.LogicalPath],
+        };
+
+        ApplyMatch(part, match);
+        part.Status = match.IsStock ? AssetStatus.Stock : AssetStatus.Resolved;
+
+        if (!string.IsNullOrEmpty(match.Container)
+            && !match.Container.Equals(modelResolved.Container, StringComparison.OrdinalIgnoreCase))
+        {
+            AddProblem($"{partPath}: взят из «{match.Container}», а модель из «{modelResolved.Container}» — "
+                       + "версии могут не совпасть");
+        }
+
+        parts.Add(part);
+        return true;
+    }
+
+    /// <summary>Читает зависимости материала. Отдельно сообщает о повреждённом файле.</summary>
+    private async Task<IReadOnlyList<AssetReference>> ReadMaterialDependenciesAsync(
+        AssetItem asset,
         ResolvedAsset material,
         CancellationToken cancellationToken)
     {
-        // Материалы маленькие (единицы килобайт), поэтому читаем их целиком и на пуле потоков.
-        return await Task.Run(
+        var text = await Task.Run(
             () =>
             {
                 try
                 {
                     using var stream = material.OpenRead();
                     using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-                    var text = reader.ReadToEnd();
-                    return MaterialDependencyScanner.ReadDependencies(text, material.LogicalPath, AssetOrigin.Vmf);
+                    return reader.ReadToEnd();
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
                 {
-                    return [];
+                    return null;
                 }
             },
             cancellationToken).ConfigureAwait(false);
+
+        if (text is null)
+        {
+            AddProblem($"{asset.LogicalPath}: файл не читается");
+            return [];
+        }
+
+        if (!MaterialDependencyScanner.TryReadDependencies(text, material.LogicalPath, out var references))
+        {
+            // Такой материал движок не разберёт и напишет KeyValues Error в консоль.
+            AddProblem($"{asset.LogicalPath}: материал повреждён, движок его не прочитает");
+            return [];
+        }
+
+        _ = asset;
+        return references;
+    }
+
+    private void AddProblem(string message)
+    {
+        if (_problems.Count < MaxProblems)
+        {
+            _problems.Add(message);
+        }
     }
 }
