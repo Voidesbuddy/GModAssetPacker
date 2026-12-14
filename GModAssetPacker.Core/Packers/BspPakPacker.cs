@@ -26,7 +26,15 @@ public static class BspPakPacker
     private const int LumpCount = 64;
     private const int LumpEntrySize = 16;
     private const int HeaderSize = 8 + (LumpCount * LumpEntrySize);
-    private const int PakFileLumpIndex = 1;
+
+    /// <summary>
+    /// Номер lump'а с архивом. Берётся из перечисления, а не пишется числом:
+    /// ошибка здесь означает запись архива в чужой участок карты.
+    /// </summary>
+    private const int PakFileLumpIndex = (int)BspLumpType.PakFile;
+
+    /// <summary>Сигнатура ZIP-архива.</summary>
+    private static readonly byte[] ZipSignature = [(byte)'P', (byte)'K', 0x03, 0x04];
 
     /// <summary>
     /// Собирает новую карту с упакованными внутрь ассетами.

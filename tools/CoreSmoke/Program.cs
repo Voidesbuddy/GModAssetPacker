@@ -33,7 +33,11 @@ try
     await VmfAsync();
 
     Console.WriteLine();
-    Console.WriteLine("=== 3. Сканер BSP ===");
+    Console.WriteLine("=== 3. Номера lump'ов BSP ===");
+    LumpIndices();
+
+    Console.WriteLine();
+    Console.WriteLine("=== 4. Сканер BSP ===");
     await BspAsync();
 
     Console.WriteLine();
@@ -476,6 +480,47 @@ async Task PackingAsync()
     Equal(3, packedScan.EntityCount, "ENTITIES читаются после сдвига lump'ов");
     Check(packedScan.References.Any(r => r.LogicalPath == "materials/mymap/wall_brick.vmt"),
         "TEXDATA читается после сдвига lump'ов");
+
+    // Главная проверка: архив должен попасть в LUMP_PAKFILE, а остальные участки остаться целыми.
+    // Раньше архив записывался в lump плоскостей, и движок падал с
+    // «CollisionBSPData_LoadPlanes: funny lump size».
+    var sourceLumps = ReadLumpTable(bspIn);
+    var packedLumps = ReadLumpTable(bspOut);
+
+    var planesIndex = (int)BspLumpType.Planes;
+    var pakIndex = (int)BspLumpType.PakFile;
+
+    Equal(sourceLumps[planesIndex].Length, packedLumps[planesIndex].Length,
+        "lump плоскостей не изменился по длине");
+
+    Check(packedLumps[planesIndex].Length > 0, $"плоскости в тестовой карте есть: {packedLumps[planesIndex].Length} байт");
+    Check(packedLumps[planesIndex].Length % 20 == 0,
+        $"размер плоскостей кратен 20 байтам: {packedLumps[planesIndex].Length}");
+
+    // Содержимое плоскостей должно остаться прежним, а не просто совпасть по длине.
+    var planesOffset = packedLumps[planesIndex].Offset;
+    var sourceBytes = File.ReadAllBytes(bspIn);
+    var packedBytes = File.ReadAllBytes(bspOut);
+
+    var planesEqual = sourceBytes
+        .AsSpan(sourceLumps[planesIndex].Offset, sourceLumps[planesIndex].Length)
+        .SequenceEqual(packedBytes.AsSpan(planesOffset, packedLumps[planesIndex].Length));
+
+    Check(planesEqual, "содержимое плоскостей не изменилось");
+
+    Check(packedLumps[pakIndex].Length > 0, $"архив лежит в LUMP_PAKFILE ({pakIndex})");
+    Check(sourceLumps[pakIndex].Length != packedLumps[pakIndex].Length || sourceLumps[pakIndex].Length == 0,
+        "длина LUMP_PAKFILE пересчитана");
+
+    using (var check = File.OpenRead(bspOut))
+    {
+        check.Position = packedLumps[pakIndex].Offset;
+        var signature = new byte[4];
+        check.ReadExactly(signature);
+
+        var isZip = signature[0] == 'P' && signature[1] == 'K';
+        Check(isZip, "в LUMP_PAKFILE действительно ZIP-архив");
+    }
 
     // Записи должны быть без сжатия — иначе Source их не увидит.
     using (var packed = BspFile.Open(bspOut))
@@ -1207,6 +1252,53 @@ async Task ModelPartsAsync()
     }
 }
 
+/// <summary>
+/// Проверяет номера lump'ов по значениям из формата Source.
+/// </summary>
+/// <remarks>
+/// Ошибка в этих числах означает чтение или запись не в тот участок карты. Один раз так
+/// и случилось: архив записывался в lump плоскостей, и движок падал с
+/// <c>CollisionBSPData_LoadPlanes: funny lump size</c>. Проверки молчали, потому что
+/// тестовая карта собиралась по тем же неверным номерам. Числа здесь продублированы
+/// специально: если кто-то поменяет перечисление, тест это заметит.
+/// </remarks>
+void LumpIndices()
+{
+    Equal(0, (int)BspLumpType.Entities, "ENTITIES = 0");
+    Equal(1, (int)BspLumpType.Planes, "PLANES = 1");
+    Equal(2, (int)BspLumpType.TexData, "TEXDATA = 2");
+    Equal(5, (int)BspLumpType.Nodes, "NODES = 5");
+    Equal(14, (int)BspLumpType.Models, "MODELS = 14");
+    Equal(26, (int)BspLumpType.DispInfo, "DISPINFO = 26");
+    Equal(29, (int)BspLumpType.PhysCollide, "PHYSCOLLIDE = 29");
+    Equal(35, (int)BspLumpType.GameLump, "GAME_LUMP = 35");
+    Equal(40, (int)BspLumpType.PakFile, "PAKFILE = 40");
+    Equal(42, (int)BspLumpType.Cubemaps, "CUBEMAPS = 42");
+    Equal(43, (int)BspLumpType.TexDataStringData, "TEXDATA_STRING_DATA = 43");
+    Equal(44, (int)BspLumpType.TexDataStringTable, "TEXDATA_STRING_TABLE = 44");
+    Equal(45, (int)BspLumpType.Overlays, "OVERLAYS = 45");
+
+    Check((int)BspLumpType.PakFile != (int)BspLumpType.Planes, "архив не пишется в плоскости");
+
+    // Карта содержит ровно 64 записи оглавления — это тоже часть формата.
+    Equal(64, (int)BspLumpType.LumpCount, "всего lump'ов в оглавлении");
+}
+
+/// <summary>Читает оглавление BSP: смещение и длину каждого lump'а.</summary>
+static (int Offset, int Length)[] ReadLumpTable(string path)
+{
+    var bytes = File.ReadAllBytes(path);
+    var entries = new (int, int)[64];
+
+    for (var i = 0; i < 64; i++)
+    {
+        var at = 8 + (i * 16);
+        entries[i] = (BitConverter.ToInt32(bytes, at), BitConverter.ToInt32(bytes, at + 4));
+    }
+
+    return entries;
+}
+
 //  ============================  Утилиты  ============================
 
 void Check(bool condition, string what)
@@ -1396,17 +1488,28 @@ internal static class Fixtures
 
         var pakBytes = BuildPakFile(("materials/already/packed.vmt", "// already inside the bsp"u8.ToArray()));
 
+        // Плоскости: 20 байт на запись. Именно этот участок пострадал, когда архив
+        // записывался не в тот lump, поэтому в тестовой карте он должен быть непустым.
+        var planes = new byte[20 * 3];
+        for (var i = 0; i < 3; i++)
+        {
+            BitConverter.TryWriteBytes(planes.AsSpan((i * 20) + 8, 4), (float)(i + 1));
+        }
+
+        // Номера lump'ов берутся из перечисления, а не пишутся числами: однажды запись
+        // архива не в тот участок уже сломала карту, и тест этого не заметил.
         var lumps = new List<(int Index, byte[] Data)>
         {
-            (0, Encoding.UTF8.GetBytes(entities)),       // ENTITIES
-            (5, texData.ToArray()),                      // TEXDATA
-            (43, stringData.ToArray()),                  // TEXDATA_STRING_DATA
-            (44, stringTable.ToArray()),                 // TEXDATA_STRING_TABLE
+            ((int)BspLumpType.Entities, Encoding.UTF8.GetBytes(entities)),
+            ((int)BspLumpType.Planes, planes),
+            ((int)BspLumpType.TexData, texData.ToArray()),
+            ((int)BspLumpType.TexDataStringData, stringData.ToArray()),
+            ((int)BspLumpType.TexDataStringTable, stringTable.ToArray()),
         };
 
         if (withPak)
         {
-            lumps.Insert(1, (1, pakBytes));
+            lumps.Add(((int)BspLumpType.PakFile, pakBytes));
         }
 
         using var file = File.Create(path);
