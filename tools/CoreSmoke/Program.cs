@@ -952,6 +952,19 @@ async Task MultiLibraryAsync()
 
     Directory.CreateDirectory(Path.Combine(modB, "cfg"));
 
+    // Мастерская: подписки Steam лежат в своей библиотеке, и там же модели с частями.
+    // Раньше мастерская искалась только в выбранной установке, поэтому при выборе
+    // библиотеки A контент из B не находился.
+    var workshopB = Path.Combine(libraryB, "steamapps", "workshop", "content", "4000");
+    Fixtures.BuildGma(
+        Path.Combine(workshopB, "1234567890", "props_se.gma"),
+        ("models/props_se/propper/desk.mdl", "MDL"u8.ToArray()),
+        ("models/props_se/propper/desk.vvd", "VVD"u8.ToArray()),
+        ("models/props_se/propper/desk.dx90.vtx", "VTX"u8.ToArray()),
+        ("materials/models/props_se/desk.vmt", "VertexLitGeneric { }"u8.ToArray()));
+
+    Directory.CreateDirectory(workshopB);
+
     // libraryfolders.vdf: обе библиотеки зарегистрированы в Steam. Каждая библиотека хранит
     // свой список, и в нём перечислены все остальные.
     Directory.CreateDirectory(Path.Combine(libraryA, "steamapps"));
@@ -1001,6 +1014,13 @@ async Task MultiLibraryAsync()
     Check(discovery.Warnings.Any(w => w.Contains("другой установки", StringComparison.Ordinal)),
         "пользователь предупреждён, что аддоны взяты из другой установки");
 
+    // Мастерская из второй библиотеки тоже должна попасть в поиск.
+    Check(discovery.Paths.Any(p => p.Label.Contains("Workshop GMA", StringComparison.Ordinal)),
+        "аддон мастерской найден в другой библиотеке Steam");
+
+    var workshopNote = discovery.Notes.FirstOrDefault(n => n.Contains("Мастерская", StringComparison.Ordinal) && n.Contains("найдено", StringComparison.Ordinal));
+    Check(workshopNote is not null, $"в пояснениях есть отчёт о мастерской: «{workshopNote}»");
+
     // 3. Ассеты из чужой библиотеки действительно находятся.
     using (var resolver = new GamePathResolver(discovery.Paths))
     {
@@ -1008,6 +1028,10 @@ async Task MultiLibraryAsync()
         Check(resolver.Resolve("models/custom/prop.mdl") is not null, "модель аддона найдена");
         Check(resolver.Resolve("materials/metro/tunnel.vmt") is not null, "материал из вложенной папки найден");
         Check(resolver.Resolve("materials/base/stock.vmt") is not null, "контент своей установки тоже найден");
+
+        // Модель из мастерской другой библиотеки: находятся и она, и её части.
+        Check(resolver.Resolve("models/props_se/propper/desk.mdl") is not null, "модель из мастерской найдена");
+        Check(resolver.Resolve("models/props_se/propper/desk.vvd") is not null, "часть модели из мастерской найдена");
     }
 
     // 4. Выбрана библиотека B: mount.cfg указывает на существующий аддон.
@@ -1110,6 +1134,10 @@ async Task ModelPartsAsync()
         "модель без .vvd отмечена в замечаниях");
     Check(summary.ProblemList.Any(p => p.Contains("chair.mdl", StringComparison.Ordinal) && p.Contains(".vtx", StringComparison.Ordinal)),
         "модель без .vtx отмечена в замечаниях");
+
+    // Счётчик неполных моделей нужен для сводки: в консоли это «Failed load of .VVD data».
+    Equal(1, summary.IncompleteModels, "неполная модель посчитана (chair.mdl)");
+    Check(summary.IncompleteModels == 1, "полные модели в счётчик не попали");
 
     // 4. У обычной модели без .phy замечаний нет.
     Check(!summary.ProblemList.Any(p => p.Contains("toilet.mdl", StringComparison.Ordinal)),

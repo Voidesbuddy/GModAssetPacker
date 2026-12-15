@@ -226,7 +226,7 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
         IAssetArchive container,
         CancellationToken cancellationToken)
     {
-        var label = $"{root.Path.Label}/{Path.GetFileName(container.FilePath)}";
+        var label = root.ContainerLabel(container.FilePath);
 
         foreach (var entry in container.EnumerateEntries())
         {
@@ -379,7 +379,7 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
 
             for (var i = 0; i < root.ArchivePaths.Length; i++)
             {
-                var label = $"{root.Path.Label}/{Path.GetFileName(root.ArchivePaths[i])}";
+                var label = root.ContainerLabel(root.ArchivePaths[i]);
 
                 if (!label.Equals(containerLabel, StringComparison.OrdinalIgnoreCase))
                 {
@@ -489,7 +489,7 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
                     continue;
                 }
 
-                var containerLabel = $"{root.Path.Label}/{Path.GetFileName(container.FilePath)}";
+                var containerLabel = root.ContainerLabel(container.FilePath);
 
                 return new ResolvedAsset(
                     key,
@@ -543,6 +543,7 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
             if (File.Exists(path.Root))
             {
                 ArchivePaths = [path.Root];
+                IsSingleArchive = true;
                 return;
             }
 
@@ -580,6 +581,21 @@ public sealed class GamePathResolver : IGamePathResolver, IDisposable
 
             return File.Exists(candidate) ? candidate : null;
         }
+
+        /// <summary>
+        /// Подпись контейнера для отчёта.
+        /// </summary>
+        /// <remarks>
+        /// Для папки добавляется имя архива, а для одиночного архива — нет: подпись корня
+        /// уже содержит имя файла, и без этого получалось «GMA: pack.gma/pack.gma».
+        /// </remarks>
+        public string ContainerLabel(string archivePath)
+            => IsSingleArchive
+                ? Path.Label
+                : $"{Path.Label}/{System.IO.Path.GetFileName(archivePath)}";
+
+        /// <summary>Корень задан одним файлом архива, а не папкой.</summary>
+        public bool IsSingleArchive { get; private init; }
 
         /// <summary>Открывает архив, определяя формат по расширению.</summary>
         private static IAssetArchive OpenArchive(string filePath)

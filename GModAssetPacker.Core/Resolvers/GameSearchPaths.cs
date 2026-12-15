@@ -241,50 +241,60 @@ public static class GameSearchPaths
             Add(trimmed, $"выбранная папка: {Path.GetFileName(trimmed)}", isStock: false);
         }
 
-        // 3. Подписки мастерской.
-        if (installRoot is not null)
+        // 3. Подписки мастерской — во всех найденных установках, а не только в выбранной.
+        //    Библиотек Steam может быть несколько, и мастерская лежит в каждой своя.
+        var workshopRoots = installations
+            .SelectMany(FindWorkshopFolders)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (workshopRoots.Count == 0 && installRoot is not null)
         {
-            foreach (var workshopRoot in FindWorkshopFolders(installRoot))
+            notes.Add("Мастерская не найдена: папка steamapps\\workshop\\content\\4000 отсутствует рядом с установкой игры.");
+        }
+
+        foreach (var workshopRoot in workshopRoots)
+        {
+            var workshopCount = 0;
+
+            foreach (var addon in SafeDirectories(workshopRoot))
             {
-                var workshopCount = 0;
+                var name = Path.GetFileName(addon);
 
-                foreach (var addon in SafeDirectories(workshopRoot))
-                {
-                    var name = Path.GetFileName(addon);
-
-                    foreach (var root in DiscoverAssetRoots(addon, maxDepth: 3))
-                    {
-                        var before = result.Count;
-                        Add(root, $"Workshop: {name}", isStock: false);
-
-                        if (result.Count > before)
-                        {
-                            workshopCount++;
-                        }
-                    }
-                }
-
-                foreach (var gma in GmaArchive.FindArchives(workshopRoot, maxDepth: 2))
+                foreach (var root in DiscoverAssetRoots(addon, maxDepth: 3))
                 {
                     var before = result.Count;
-                    Add(gma, $"Workshop GMA: {Path.GetFileName(gma)}", isStock: false);
+                    Add(root, $"Workshop: {name}", isStock: false);
 
                     if (result.Count > before)
                     {
                         workshopCount++;
                     }
                 }
-
-                notes.Add(workshopCount > 0
-                    ? $"Мастерская: найдено аддонов — {workshopCount}."
-                    : $"Мастерская найдена, но контента в ней нет: {workshopRoot}");
             }
+
+            foreach (var gma in GmaArchive.FindArchives(workshopRoot, maxDepth: 2))
+            {
+                var before = result.Count;
+                Add(gma, $"Workshop GMA: {Path.GetFileName(gma)}", isStock: false);
+
+                if (result.Count > before)
+                {
+                    workshopCount++;
+                }
+            }
+
+            notes.Add(workshopCount > 0
+                ? $"Мастерская {workshopRoot}: найдено аддонов — {workshopCount}."
+                : $"Мастерская найдена, но контента в ней нет: {workshopRoot}");
         }
 
-        // 4. Кэш мастерской.
-        if (modFolder is not null)
+        // 4. Кэш мастерской — тоже во всех установках.
+        foreach (var installation in installations)
         {
-            foreach (var gma in GmaArchive.FindArchives(Path.Combine(modFolder, "cache", "workshop"), maxDepth: 2))
+            var cache = Path.Combine(installation, GarrysModFolder, "cache", "workshop");
+
+            foreach (var gma in GmaArchive.FindArchives(cache, maxDepth: 2))
             {
                 Add(gma, $"Кэш мастерской: {Path.GetFileName(gma)}", isStock: false);
             }
@@ -364,8 +374,15 @@ public static class GameSearchPaths
             Add(Path.Combine(installation, GarrysModFolder), $"{GarrysModFolder} ({installation})", isStock: true);
         }
 
+        // Смонтированные игры лежат в своих библиотеках: cstrike и hl2 из другой библиотеки
+        // тоже должны попасть в поиск, иначе их контент будет считаться потерянным.
         foreach (var game in mountedGames)
         {
+            foreach (var installation in installations)
+            {
+                Add(Path.Combine(installation, game), $"{game} ({installation})", isStock: true);
+            }
+
             Add(Path.Combine(installRoot ?? trimmed, game), game, isStock: true);
         }
 

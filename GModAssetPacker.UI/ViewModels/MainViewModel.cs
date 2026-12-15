@@ -763,6 +763,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     + $"из них по имени: {summary.NameMatched}.");
         AppLog.Info($"Ассетов в списке всего: {Assets.Count}, к упаковке: {PackableCount}.");
 
+        if (summary.IncompleteModels > 0)
+        {
+            AppLog.Warn($"Моделей без обязательных частей: {summary.IncompleteModels}. "
+                        + "В игре они не загрузятся: в консоли это «Failed load of .VVD data» "
+                        + "и «Can't create physics object».");
+        }
+
         foreach (var source in _resolver?.DescribeSources() ?? [])
         {
             AppLog.Detail($"источник: {source}");
@@ -903,6 +910,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (summary.NameMatched > 0)
         {
             StatusText += $" По имени найдено: {summary.NameMatched} — раскладка папок отличалась от путей в карте.";
+        }
+
+        if (summary.IncompleteModels > 0)
+        {
+            StatusText += $" Моделей без частей: {summary.IncompleteModels} — в игре они не загрузятся.";
         }
 
         OnPropertyChanged(nameof(PackableCount));

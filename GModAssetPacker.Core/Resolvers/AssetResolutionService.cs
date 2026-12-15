@@ -16,13 +16,18 @@ namespace GModAssetPacker.Core.Resolvers;
 /// То, из-за чего контент будет работать не полностью: модель без данных вершин,
 /// неразбираемый материал, часть модели из другой версии.
 /// </param>
+/// <param name="IncompleteModels">
+/// Сколько моделей не загрузится в игре из-за отсутствующих частей. В консоли это
+/// «MDLCache: Failed load of .VVD data» и «Can't create physics object».
+/// </param>
 public readonly record struct ResolutionSummary(
     int Resolved,
     int Stock,
     int Missing,
     IReadOnlyList<AssetItem> Dependencies,
     int NameMatched = 0,
-    IReadOnlyList<string>? Problems = null)
+    IReadOnlyList<string>? Problems = null,
+    int IncompleteModels = 0)
 {
     /// <summary>Всего обработано.</summary>
     public int Total => Resolved + Stock + Missing;
@@ -52,6 +57,7 @@ public sealed class AssetResolutionService(IGamePathResolver resolver, bool reso
     private const int MaxProblems = 40;
 
     private readonly List<string> _problems = [];
+    private readonly HashSet<string> _incompleteModelPaths = new(StringComparer.Ordinal);
 
     /// <summary>Резолвер, которым пользуется сервис.</summary>
     public IGamePathResolver Resolver { get; } = resolver ?? throw new ArgumentNullException(nameof(resolver));
@@ -73,6 +79,7 @@ public sealed class AssetResolutionService(IGamePathResolver resolver, bool reso
         ArgumentNullException.ThrowIfNull(assets);
 
         _problems.Clear();
+        _incompleteModelPaths.Clear();
 
         var queue = new Queue<AssetItem>(assets);
         var known = assets.Select(static a => a.LogicalPath).ToHashSet(StringComparer.Ordinal);
@@ -188,7 +195,7 @@ public sealed class AssetResolutionService(IGamePathResolver resolver, bool reso
             }
         }
 
-        return new ResolutionSummary(resolved, stock, missing, dependencies, nameMatched, _problems.ToArray());
+        return new ResolutionSummary(resolved, stock, missing, dependencies, nameMatched, _problems.ToArray(), _incompleteModelPaths.Count);
     }
 
     /// <summary>Переносит результат поиска в модель ассета.</summary>
@@ -291,6 +298,9 @@ public sealed class AssetResolutionService(IGamePathResolver resolver, bool reso
         {
             if (required)
             {
+                // Считаем именно модели, а не файлы: у одной модели может не хватать
+                // и .vvd, и .vtx, а в сводке она должна быть одной строкой.
+                _incompleteModelPaths.Add(model.LogicalPath);
                 AddProblem($"{model.LogicalPath}: нет файла {Path.GetFileName(partPath)} — модель не загрузится");
             }
 
