@@ -172,14 +172,29 @@
                         <RadioButton Content="Аддон (папка)"
                                      GroupName="PackTarget"
                                      IsChecked="{Binding PackToAddonFolder}" />
-                        <RadioButton Content="Внутрь .bsp"
+                        <RadioButton Content="Внутрь .bsp · нестабильно"
                                      GroupName="PackTarget"
-                                     IsChecked="{Binding EmbedInBsp}" />
+                                     IsChecked="{Binding EmbedInBsp}"
+                                     ToolTip="Режим в разработке: программа перезаписывает оглавление карты" />
                     </StackPanel>
 
-                    <TextBlock Margin="0,0,0,12"
+                    <TextBlock Margin="0,0,0,8"
                                Style="{StaticResource CaptionTextStyle}"
                                Text="{Binding TargetDescription}" />
+
+                    <!--  Предупреждение видно только для нестабильного режима.  -->
+                    <Border Margin="0,0,0,12"
+                            Padding="10,8"
+                            Background="{StaticResource SurfaceAltBrush}"
+                            BorderBrush="{StaticResource WarningBrush}"
+                            BorderThickness="1,1,1,1"
+                            CornerRadius="6"
+                            Visibility="{Binding EmbedInBsp, Converter={StaticResource BooleanToVisibilityConverter}}">
+                        <TextBlock FontSize="11.5"
+                                   Foreground="{StaticResource WarningBrush}"
+                                   Text="Режим в разработке. Результат пишется отдельным файлом &lt;карта&gt;.packed.bsp и перед записью спросит подтверждение. Исходную карту сохраните."
+                                   TextWrapping="Wrap" />
+                    </Border>
 
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                         <Button Margin="0,0,8,0"

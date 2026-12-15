@@ -224,6 +224,30 @@ var thread = new Thread(() =>
 
         viewModel.SearchSources.Clear();
 
+        Console.WriteLine("4e. Пометка «нестабильно» у режима «внутрь .bsp»");
+        viewModel.Target = PackTarget.EmbeddedBsp;
+        PumpDispatcher(TimeSpan.FromMilliseconds(150));
+        host.UpdateLayout();
+
+        var warningText = FindAll<TextBlock>(host)
+            .FirstOrDefault(t => t.Text.Contains("Режим в разработке", StringComparison.Ordinal));
+
+        Check(warningText is not null, "текст предупреждения есть в разметке");
+        Check(warningText is not null && IsEffectivelyVisible(warningText),
+            "предупреждение видно при выборе режима «внутрь .bsp»");
+
+        var unreliableRadio = FindAll<RadioButton>(host)
+            .FirstOrDefault(r => r.Content is string text && text.Contains("нестабильно", StringComparison.Ordinal));
+
+        Check(unreliableRadio is not null, "у режима «внутрь .bsp» есть пометка в подписи");
+
+        viewModel.Target = PackTarget.AddonFolder;
+        PumpDispatcher(TimeSpan.FromMilliseconds(150));
+        host.UpdateLayout();
+
+        Check(warningText is not null && !IsEffectivelyVisible(warningText),
+            "для папки аддона предупреждение скрыто");
+
         Console.WriteLine("5. Иконка приложения из вектора Logo.xaml");
         var iconPath = Path.Combine(repositoryRoot, "GModAssetPacker.UI", "Assets", "app.ico");
         GenerateIcon((DrawingImage)app.Resources["Image.AppLogo"], iconPath);
@@ -248,6 +272,14 @@ var thread = new Thread(() =>
         viewModel.Target = PackTarget.EmbeddedBsp;
         Check(viewModel.EmbedInBsp && !viewModel.PackToAddonFolder, "переключатель режима упаковки");
         Check(viewModel.TargetDescription.Contains("LUMP_PAKFILE"), "описание режима «в .bsp»");
+
+        // Режим записи в карту помечен как нестабильный.
+        Check(viewModel.TargetDescription.Contains("нестабильн", StringComparison.OrdinalIgnoreCase),
+            "в описании режима сказано, что он нестабилен");
+        Check(PackTarget.EmbeddedBsp.ToDisplayName().Contains("нестабильно", StringComparison.OrdinalIgnoreCase),
+            $"в названии режима есть пометка: «{PackTarget.EmbeddedBsp.ToDisplayName()}»");
+        Check(PackTarget.EmbeddedBsp.IsExperimental(), "режим «внутрь .bsp» считается экспериментальным");
+        Check(!PackTarget.AddonFolder.IsExperimental(), "упаковка в папку не экспериментальная");
 
         viewModel.Assets.Add(new AssetItem
         {
@@ -290,6 +322,9 @@ var thread = new Thread(() =>
 
         Console.WriteLine("7c. Настройки: сохранение и восстановление");
         SettingsChecks(repositoryRoot);
+
+        Console.WriteLine("7d. Подтверждение перед записью в карту");
+        ConfirmationChecks(repositoryRoot);
 
         Console.WriteLine("8. Модель AssetItem");
         var asset = new AssetItem
@@ -585,6 +620,123 @@ static void SettingsChecks(string repositoryRoot)
         else
         {
             File.WriteAllText(defaultPath, backup);
+        }
+    }
+}
+
+// Проверяет, что нестабильный режим спрашивает подтверждение и что отказ отменяет запись.
+static void ConfirmationChecks(string repositoryRoot)
+{
+    var workDirectory = Path.Combine(repositoryRoot, ".tmp", "confirm");
+    Directory.CreateDirectory(workDirectory);
+
+    // Каждое создание ViewModel сохраняет настройки при закрытии, а сюда попадает
+    // выбранный режим «внутрь .bsp». Без восстановления следующий запуск теста
+    // начал бы не с того режима, поэтому файл настроек возвращаем как был.
+    var settingsPath = AppSettingsStore.DefaultPath;
+    var backup = File.Exists(settingsPath) ? File.ReadAllText(settingsPath) : null;
+
+    try
+    {
+        RunChecks();
+    }
+    finally
+    {
+        if (backup is null)
+        {
+            if (File.Exists(settingsPath))
+            {
+                File.Delete(settingsPath);
+            }
+        }
+        else
+        {
+            File.WriteAllText(settingsPath, backup);
+        }
+    }
+
+    void RunChecks()
+    {
+        var assetFile = Path.Combine(workDirectory, "wall.vmt");
+        File.WriteAllText(assetFile, "VertexLitGeneric { }");
+
+        var mapFile = Path.Combine(workDirectory, "gm_confirm.bsp");
+
+        // Минимальная, но корректная по структуре карта: сигнатура, версия и 64 записи оглавления.
+        var header = new byte[8 + (64 * 16)];
+        "VBSP"u8.CopyTo(header);
+        BitConverter.TryWriteBytes(header.AsSpan(4, 4), 20);
+        File.WriteAllBytes(mapFile, header);
+
+        foreach (var (answer, expectedStatus, forbidden) in new[]
+        {
+            (false, "отменена", true),
+            (true, "завершена", false),
+        })
+        {
+            var shell = new StubFileDialogService(confirmAnswer: answer);
+
+            using (var viewModel = new MainViewModel(
+                       shell,
+                       new StubUpdateChecker(new Version(1, 0, 0), UpdateCheckResult.UpToDate(new Version(1, 0, 0))),
+                       new UpdateInstaller()))
+            {
+                viewModel.SourcePath = mapFile;
+                viewModel.OutputPath = workDirectory;
+                viewModel.Target = PackTarget.EmbeddedBsp;
+
+                viewModel.Assets.Add(new AssetItem
+                {
+                    LogicalPath = "materials/confirm/wall.vmt",
+                    Type = AssetType.Material,
+                    Status = AssetStatus.Resolved,
+                    SourceFile = assetFile,
+                });
+
+                Check(viewModel.PackCommand.CanExecute(null), $"упаковка доступна при подтверждении={answer}");
+
+                viewModel.PackCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+
+                Check(shell.ConfirmCalls == 1, $"подтверждение запрошено один раз при ответе {answer}");
+                Check(viewModel.StatusText.Contains(expectedStatus, StringComparison.OrdinalIgnoreCase),
+                    $"статус после ответа {answer}: «{viewModel.StatusText}»");
+
+                var packed = Path.Combine(workDirectory, "gm_confirm.packed.bsp");
+                Check(File.Exists(packed) != forbidden,
+                    answer ? "при согласии файл карты записан" : "при отказе файл карты не создан");
+
+                if (!forbidden && File.Exists(packed))
+                {
+                    File.Delete(packed);
+                }
+            }
+        }
+
+        // В режиме папки подтверждение не спрашивается.
+        var folderShell = new StubFileDialogService(confirmAnswer: false);
+
+        using (var viewModel = new MainViewModel(
+                   folderShell,
+                   new StubUpdateChecker(new Version(1, 0, 0), UpdateCheckResult.UpToDate(new Version(1, 0, 0))),
+                   new UpdateInstaller()))
+        {
+            viewModel.SourcePath = mapFile;
+            viewModel.OutputPath = Path.Combine(workDirectory, "addon");
+            viewModel.Target = PackTarget.AddonFolder;
+
+            viewModel.Assets.Add(new AssetItem
+            {
+                LogicalPath = "materials/confirm/wall.vmt",
+                Type = AssetType.Material,
+                Status = AssetStatus.Resolved,
+                SourceFile = assetFile,
+            });
+
+            viewModel.PackCommand.ExecuteAsync(null).GetAwaiter().GetResult();
+
+            Check(folderShell.ConfirmCalls == 0, "для папки аддона подтверждение не запрашивается");
+            Check(File.Exists(Path.Combine(workDirectory, "addon", "materials", "confirm", "wall.vmt")),
+                "упаковка в папку прошла без подтверждения");
         }
     }
 }
@@ -933,4 +1085,34 @@ internal sealed class StubUpdateChecker(Version currentVersion, UpdateCheckResul
 
     public Task<UpdateCheckResult> CheckAsync(CancellationToken cancellationToken = default)
         => Task.FromResult(result);
+}
+
+/// <summary>
+/// Подменяет диалоги: подтверждение возвращает заранее заданный ответ и считает вызовы,
+/// чтобы проверить, спрашивает ли программа разрешение перед записью в карту.
+/// </summary>
+internal sealed class StubFileDialogService(bool confirmAnswer) : IFileDialogService
+{
+    /// <summary>Сколько раз спрашивали подтверждение.</summary>
+    public int ConfirmCalls { get; private set; }
+
+    public string? PickFile(string title, string filter, string? initialPath = null) => null;
+
+    public string? PickFolder(string title, string? initialDirectory = null) => null;
+
+    public void RevealInExplorer(string path)
+    {
+        // В тестах проводник не нужен.
+    }
+
+    public void OpenUrl(string url)
+    {
+        // В тестах браузер не нужен.
+    }
+
+    public bool Confirm(string title, string message)
+    {
+        ConfirmCalls++;
+        return confirmAnswer;
+    }
 }

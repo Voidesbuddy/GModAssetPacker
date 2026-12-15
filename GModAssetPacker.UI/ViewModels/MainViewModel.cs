@@ -651,6 +651,28 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            // Режим записи в карту помечен как нестабильный: спрашиваем подтверждение,
+            // чтобы случайное нажатие не испортило карту.
+            if (Target.IsExperimental())
+            {
+                AppLog.Warn($"Выбран нестабильный режим: {Target.ToDisplayName()}.");
+
+                if (!_shell.Confirm(
+                        "Нестабильный режим",
+                        $"Записать {sources.Count} файлов внутрь карты?\n\n"
+                        + "Режим «Внутрь .bsp» помечен как нестабильный: программа перезаписывает "
+                        + "оглавление карты. Если что-то пойдёт не так, движок откажется её загружать.\n\n"
+                        + $"Результат будет сохранён отдельным файлом:\n{ResolveBspOutputPath()}\n\n"
+                        + "Исходная карта не изменяется. Продолжить?"))
+                {
+                    StatusText = "Упаковка внутрь .bsp отменена пользователем.";
+                    AppLog.Warn("Пользователь отменил запись в карту.");
+
+                    // Отменяем до начала работы: выход через finally сбросит состояние.
+                    return;
+                }
+            }
+
             foreach (var source in sources)
             {
                 AppLog.Detail($"к записи: {source.Asset.LogicalPath}");

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Windows;
 using Microsoft.Win32;
 
 namespace GModAssetPacker.UI.Services;
@@ -72,6 +73,15 @@ public sealed class FileDialogService : IFileDialogService
             UseShellExecute = true,
         });
     }
+
+    /// <inheritdoc />
+    public bool Confirm(string title, string message)
+        => MessageBox.Show(
+            message,
+            title,
+            MessageBoxButton.OKCancel,
+            MessageBoxImage.Warning,
+            MessageBoxResult.Cancel) == MessageBoxResult.OK;
 
     /// <summary>Открывает диалог в папке ранее выбранного файла, если она ещё существует.</summary>
     private static void ApplyInitialLocation(FileDialog dialog, string? initialPath)

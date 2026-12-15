@@ -23,4 +23,9 @@ public interface IFileDialogService
 
     /// <summary>Открывает ссылку в браузере по умолчанию.</summary>
     void OpenUrl(string url);
+
+    /// <summary>Спрашивает подтверждение. Возвращает <see langword="true"/>, если пользователь согласился.</summary>
+    /// <param name="title">Заголовок окна.</param>
+    /// <param name="message">Что именно подтверждается.</param>
+    bool Confirm(string title, string message);
 }
